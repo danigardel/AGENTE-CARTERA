@@ -47,10 +47,10 @@ export default Object.freeze({
   "CAT1.SG": 49055,
   "NVD.SG": 43763,
   "MS51.SG": 3378406,
-  "2LU.SG": 116004,
+  "LU2.SG": 116004,
   "INL.SG": 42023,
   "A59.SG": 363420,
-  "MDF.SG": 752889,
+  "MMF.SG": 752889,
   "VRT": 1702559,
   "12DA.SG": 791773,
   "IDA.SG": 93150

@@ -35,6 +35,7 @@ from daily_report import (
     load_portfolio_transactions,
     portfolio_assets_from_transactions,
     portfolio_rotation_signal,
+    portfolio_sell_signals,
     portfolio_transactions_from_activity,
 )
 
@@ -47,6 +48,7 @@ def _empty_state(
     local_date: str,
     last_manual_shot_quincena: str | None = None,
     rotation_alerts: dict[str, dict[str, Any]] | None = None,
+    sell_alerts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     state = {
         "date": local_date,
@@ -54,6 +56,7 @@ def _empty_state(
         "dip_candidates": {},
         "floor_alerts_today": {},
         "rotation_alerts": rotation_alerts or {},
+        "sell_alerts": sell_alerts or {},
     }
     if last_manual_shot_quincena:
         state["last_manual_shot_quincena"] = last_manual_shot_quincena
@@ -82,6 +85,19 @@ def _validated_rotation_alerts(value: Any) -> dict[str, dict[str, Any]]:
     }
 
 
+def _validated_sell_alerts(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        ticker: {"active": True, "mode": item["mode"]}
+        for ticker, item in value.items()
+        if isinstance(ticker, str)
+        and isinstance(item, dict)
+        and item.get("active") is True
+        and item.get("mode") in {"partial", "thesis"}
+    }
+
+
 def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -101,6 +117,7 @@ def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
             local_date,
             previous_manual_shot,
             _validated_rotation_alerts(value.get("rotation_alerts", {})),
+            _validated_sell_alerts(value.get("sell_alerts", {})),
         )
     alerts = value.get("alerts")
     if not isinstance(alerts, dict):
@@ -178,6 +195,7 @@ def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
         "rotation_alerts": _validated_rotation_alerts(
             value.get("rotation_alerts", {})
         ),
+        "sell_alerts": _validated_sell_alerts(value.get("sell_alerts", {})),
         **(
             {"last_manual_shot_quincena": last_manual_shot_quincena}
             if last_manual_shot_quincena
@@ -508,6 +526,71 @@ def find_rotation_alerts(
     return alerts
 
 
+def find_sell_alerts(
+    portfolio: list[PortfolioPosition],
+    reports: list[StockReport],
+    floor_statuses: dict[str, dict[str, Any]],
+    state: dict[str, Any],
+    now: datetime,
+) -> list[dict[str, Any]]:
+    tracked = state.setdefault("sell_alerts", {})
+    reports_by_ticker = {
+        report.company.ticker: report
+        for report in reports
+        if report.company.ticker
+    }
+    reports_by_name = {
+        report.company.name.casefold(): report for report in reports
+    }
+    held_tickers = {position.asset.ticker for position in portfolio}
+    for ticker in list(tracked):
+        if ticker not in held_tickers:
+            tracked.pop(ticker, None)
+
+    alerts = []
+    for position in portfolio:
+        ticker = position.asset.ticker
+        report = reports_by_ticker.get(ticker) or reports_by_name.get(
+            position.asset.name.casefold()
+        )
+        status = floor_statuses.get(ticker)
+        signal = portfolio_sell_signals(
+            position,
+            report,
+            portfolio,
+            status,
+            now,
+        )
+        mode = (
+            "partial"
+            if signal["partial_triggered"]
+            else "thesis"
+            if signal["thesis_triggered"]
+            else None
+        )
+        if mode is None:
+            tracked.pop(ticker, None)
+            continue
+        previous = tracked.get(ticker)
+        if isinstance(previous, dict) and previous.get("mode") == mode:
+            continue
+        alerts.append(
+            {
+                "ticker": ticker,
+                "name": position.asset.name,
+                "category": "partial_sale" if mode == "partial" else "thesis_sale",
+                "mode": mode,
+                "current_value_eur": signal["current_value_eur"],
+                "weight_pct": signal["weight_pct"],
+                "return_12m_pct": signal["return_12m_pct"],
+                "pct_vs_sma200": signal["pct_vs_sma200"],
+                "valuation_category": signal["valuation_category"],
+                "partial_reasons": signal["partial_reasons"],
+            }
+        )
+    return alerts
+
+
 def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
     if not alerts:
         return False
@@ -538,6 +621,8 @@ def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
         ("dip_candidate", "🎯 CANDIDATAS BUY THE DIP:"),
         ("price_floor", "🧱 PRECIOS SUELO:"),
         ("rotation_signal", "🔄 CONDICIONES DE ROTACIÓN OBSERVADAS:"),
+        ("partial_sale", "⚖️ VENTA PARCIAL POR EUFORIA / REBALANCEO:"),
+        ("thesis_sale", "🚨 POSIBLE VENTA TOTAL POR TESIS ROTA:"),
     )
     lines: list[str] = []
     for category, heading in headings:
@@ -599,6 +684,23 @@ def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
                     f"{alert['calendar_year']} · "
                     f"{alert['pct_vs_sma200']:+.2f}% sobre SMA200 · ATH. "
                     "Aviso informativo para revisión manual; no es una orden."
+                )
+                continue
+            if category == "partial_sale":
+                reasons = ", ".join(alert["partial_reasons"]) or "criterios activados"
+                return_12m = alert["return_12m_pct"]
+                lines.append(
+                    f"- {alert['name']} ({alert['ticker']}): crecimiento 12M "
+                    f"{return_12m:+.2f}% · {alert['pct_vs_sma200']:+.2f}% "
+                    f"sobre SMA200 · ATH · {reasons}. "
+                    "Revisar venta parcial del 30-50 % y rotar hacia Core/ETF infravalorado."
+                )
+                continue
+            if category == "thesis_sale":
+                lines.append(
+                    f"- {alert['name']} ({alert['ticker']}): deterioro estructural "
+                    "cuantitativo detectable por los datos (beneficios, valoración o "
+                    "precio). Revisar antes de considerar venta total; no es una orden."
                 )
                 continue
             daily_change = alert["daily_change_pct"]
@@ -748,7 +850,20 @@ def run_agent(
         state,
         now,
     )
-    alerts = [*price_alerts, *dip_alerts, *floor_alerts, *rotation_alerts]
+    sell_alerts = find_sell_alerts(
+        portfolio,
+        reports,
+        floor_statuses,
+        state,
+        now,
+    )
+    alerts = [
+        *price_alerts,
+        *dip_alerts,
+        *floor_alerts,
+        *rotation_alerts,
+        *sell_alerts,
+    ]
     if alerts and send_price_alerts(alerts):
         for alert in alerts:
             if alert["category"] == "dip_candidate":
@@ -768,6 +883,12 @@ def run_agent(
                 continue
             if alert["category"] == "rotation_signal":
                 state["rotation_alerts"][alert["ticker"]] = {"active": True}
+                continue
+            if alert["category"] in {"partial_sale", "thesis_sale"}:
+                state["sell_alerts"][alert["ticker"]] = {
+                    "active": True,
+                    "mode": alert["mode"],
+                }
                 continue
             state["alerts"][alert["ticker"]] = {
                 "last_alerted_pct": alert["daily_change_pct"],

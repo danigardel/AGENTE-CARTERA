@@ -104,14 +104,18 @@
   se recalculan respecto al precio actual en EUR, convirtiendo a la divisa
   original de cada referencia fundamental cuando sea necesario.
 - La SMA200 representa la media de 200 cierres de sesión. Se usa el dato
-  `twoHundredDayAverage` de Yahoo cuando está disponible; para ETF y fondos
-  indexados se calcula desde los últimos 200 cierres, y Azvalor International
-  desde sus últimos 200 valores liquidativos del feed público de la gestora.
-  Los valores se normalizan a EUR y se guardan con cuatro decimales; la
-  interfaz los muestra con dos. Si falta historial suficiente, no se inventa
-  la métrica. La distancia al precio es contexto descriptivo, no predicción.
+  `twoHundredDayAverage` de Yahoo cuando está disponible, dando prioridad al
+  ticker matriz si existe; para ETF y fondos indexados se calcula desde los
+  últimos 200 cierres, y Azvalor International desde sus últimos 200 valores
+  liquidativos del feed público de la gestora. Los precios de la matriz se
+  escalan al instrumento local cuando hay una relación de unidades conocida
+  (Samsung GDR: 25 acciones ordinarias). Los valores se normalizan a EUR y se
+  guardan con cuatro decimales; la interfaz los muestra con dos. Si falta
+  historial suficiente, no se inventa la métrica. La distancia al precio es
+  contexto descriptivo, no predicción.
 - `COMPANIES` clasifica instrumentos como acciones, ETF, fondos indexados,
-  fondos activos o empresas privadas. Los fondos y activos privados no reciben
+  fondos activos o empresas privadas. SpaceX se clasifica como acción cotizada;
+  Anthropic sigue siendo privada. Los fondos y activos privados no reciben
   valoración PER/PEG como si fueran empresas cotizadas ni señales de rotación
   diseñadas para acciones.
 - MercadoLibre se presenta de forma consistente como `MLB1.SG` (EUR), con
@@ -137,10 +141,10 @@
 - El escáner «buy the dip» puntúa señales deterministas (drawdown de 52 semanas,
   RSI(14), SMA200 y potencial de analistas, PEG y proximidad de resultados); la
   IA puede explicar la señal, no sustituye la puntuación. La matriz PER+PEG
-  prioriza Forward PE positivo sobre PER TTM, marca combinaciones favorables,
-  mixtas o de riesgo y ajusta la puntuación/razones de Buy the Dip. El
-  diagnóstico es orientativo: no clasifica ETF/fondos ni datos incompletos, y
-  exige comparar múltiplos con empresas del mismo sector.
+  prioriza Forward PE positivo sobre PER TTM y muestra combinaciones
+  orientativas, pero no ajusta el score ni bloquea señales de suelo porque no
+  está ajustada por sector ni ciclo. No clasifica ETF/fondos ni datos
+  incompletos.
 - La señal informativa de rotación de una posición exige, a la vez, un
   rendimiento propio de al menos 100 % en algún año natural ya finalizado,
   una distancia estrictamente superior al 40 % sobre la SMA200 y una
@@ -152,10 +156,22 @@
   condiciones por Telegram, con deduplicación persistente. Es un aviso para
   revisión manual, no una recomendación ni una orden; no se aplica a
   fondos/ETF ni a empresas privadas.
+- Las reglas de salida se separan en dos modos. La «venta parcial por
+  euforia/rebalanceo» exige crecimiento de al menos 100 % en los últimos 12
+  meses, una distancia estrictamente superior al 40 % sobre SMA200, cotización
+  en máximo histórico y una valoración extrema (burbuja/sobrevalorada) o peso
+  superior al 12 % con valor superior a 150 €. Sugiere solo el 30-50 % para
+  revisión y posible traslado a Core/ETF. La «venta total por tesis rota» usa
+  deterioros fundamentales ya calculados por el motor, exige al menos 25 € de
+  posición y requiere confirmación externa de la tesis. Las posiciones Core
+  configuradas quedan excluidas de ambas ventas por máximos. Las señales se
+  muestran en la posición y pueden deduplicarse por Telegram; no son órdenes.
 - El diagnóstico de valoración se exporta en las fichas y `market_data.json`,
-  llega al prompt IA y acompaña alertas de precios y candidatas Buy the Dip
-  cuando existen PER y PEG positivos. Los beneficios TTM atípicos pueden
-  distorsionar el PER; cuando no existe Forward PE, el TTM es solo respaldo.
+  llega al prompt IA y acompaña el contexto de alertas de precios y candidatas
+  Buy the Dip cuando existen PER y PEG positivos; no es una señal autónoma ni
+  altera el score del escáner o los candados de compra. Los beneficios TTM
+  atípicos pueden distorsionar el PER; cuando no existe Forward PE, el TTM es
+  solo respaldo.
 - Las métricas cuantitativas de riesgo (volatilidad, drawdown, Sharpe/Sortino,
   beta/correlación, exposiciones, look-through y stress tests) se calculan con
   históricos públicos para aportar contexto al análisis; no son predicciones.
@@ -197,6 +213,7 @@ La suite específica del informe se ejecuta con:
 python -m unittest discover -s tests -p test_daily_report.py
 ```
 
-En la validación del 17 de noviembre de 2026 pasaron las 173 pruebas de
-`test_daily_report.py` y las 17 de `test_agent.py`. Repetir las suites tras
-cambios posteriores antes de publicar.
+En la validación del 30 de noviembre de 2026 pasaron las 213 pruebas de
+`tests/`, las 11 de `chat_service/tests/`, las comprobaciones JavaScript
+inline y la sintaxis Python. Repetir las suites tras cambios posteriores
+antes de publicar.

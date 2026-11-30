@@ -115,6 +115,7 @@ from daily_report import (
     _portfolio_transaction_chart_data,
     _portfolio_position_activity_details,
     portfolio_rotation_signal,
+    portfolio_sell_signals,
     _consume_fifo_lots,
     collect_reports,
     render_dashboard,
@@ -161,9 +162,15 @@ class SentimentTests(unittest.TestCase):
         self.addCleanup(vix_patcher.stop)
 
     def test_sentiment_thresholds_and_missing_data(self):
-        self.assertEqual(classify_sentiment(0.2), ("Alcista", "bullish"))
-        self.assertEqual(classify_sentiment(-0.2), ("Bajista", "bearish"))
-        self.assertEqual(classify_sentiment(0), ("Neutral", "neutral"))
+        self.assertEqual(
+            classify_sentiment(0.2),
+            ("Tono textual positivo", "bullish"),
+        )
+        self.assertEqual(
+            classify_sentiment(-0.2),
+            ("Tono textual negativo", "bearish"),
+        )
+        self.assertEqual(classify_sentiment(0), ("Tono textual neutro", "neutral"))
         self.assertEqual(classify_sentiment(None), ("Sin datos", "neutral"))
 
     @patch("daily_report.feedparser.parse")
@@ -734,6 +741,8 @@ class SentimentTests(unittest.TestCase):
             "currentPrice": 90.0,
             "fiftyTwoWeekHigh": 120.0,
             "fiftyTwoWeekLow": 80.0,
+            "fiftyDayAverage": 80.0,
+            "twoHundredDayAverage": 110.0,
         }
         primary_info = {
             "currency": "USD",
@@ -774,6 +783,48 @@ class SentimentTests(unittest.TestCase):
         self.assertAlmostEqual(quote.extra["all_time_high_eur"], 180.0)
         self.assertAlmostEqual(quote.extra["pct_from_all_time_high"], -38.8889)
 
+    @patch("daily_report.get_previous_fx_rate", return_value=0.0006)
+    @patch("daily_report.get_fx_rate", return_value=0.0007)
+    @patch("daily_report.yf.Ticker")
+    def test_primary_quote_fallback_preserves_gdr_unit_ratio(
+        self,
+        ticker_mock,
+        _fx_mock,
+        _previous_fx_mock,
+    ):
+        def ticker_factory(symbol):
+            if symbol == "SMSN.IL":
+                info = {"currency": "USD"}
+            else:
+                info = {
+                    "currency": "KRW",
+                    "currentPrice": 1000.0,
+                    "previousClose": 900.0,
+                    "targetMeanPrice": 1200.0,
+                    "twoHundredDayAverage": 800.0,
+                }
+            return SimpleNamespace(
+                get_info=lambda: info,
+                history=lambda **_kwargs: pd.DataFrame(),
+            )
+
+        ticker_mock.side_effect = ticker_factory
+
+        quote = fetch_quote(
+            Company(
+                "Samsung (GDR)",
+                "SMSN.IL",
+                "005930.KS",
+                primary_quote_multiplier=25.0,
+            )
+        )
+
+        self.assertEqual(quote.price_ticker, "005930.KS")
+        self.assertAlmostEqual(quote.current_price_eur, 17.5)
+        self.assertAlmostEqual(quote.previous_close_eur, 13.5)
+        self.assertAlmostEqual(quote.target_mean_eur, 21.0)
+        self.assertAlmostEqual(quote.extra["sma200_eur"], 14.0)
+
     def test_rsi14_calculates_and_handles_insufficient_history(self):
         increasing = pd.Series(range(1, 21), dtype="float64")
 
@@ -782,12 +833,12 @@ class SentimentTests(unittest.TestCase):
 
     def test_fundamental_valuation_matrix_and_forward_pe_priority(self):
         cases = [
-            (10, 0.8, "ideal_bargain", "La Ganga Ideal", "Sí, muy barata."),
-            (25, 0.8, "growth_at_fair_price", "Crecimiento a Buen Precio", "Sí, barata por crecimiento."),
-            (16, 1.2, "fair_value", "Valoración Justa", "Precio razonable. (Equilibrada)."),
-            (10, 2, "value_trap", "Trampa de Valor", "Falsamente barata. (Evitar)."),
-            (25, 2, "overvalued", "Sobrevaloración Clara", "No, está cara."),
-            (45, 3, "bubble", "Burbuja / Euforia", "Peligrosamente cara."),
+            (10, 0.8, "ideal_bargain", "La Ganga Ideal", "Múltiplos bajos según esta matriz orientativa."),
+            (25, 0.8, "growth_at_fair_price", "Crecimiento a Buen Precio", "PEG bajo según esta matriz; valida el crecimiento."),
+            (16, 1.2, "fair_value", "Valoración Justa", "Múltiplos intermedios según esta matriz orientativa."),
+            (10, 2, "value_trap", "Trampa de Valor", "PER bajo y PEG alto; puede reflejar un ciclo adverso."),
+            (25, 2, "overvalued", "Sobrevaloración Clara", "PER y PEG altos según esta matriz orientativa."),
+            (45, 3, "bubble", "Burbuja / Euforia", "Múltiplos muy altos; las expectativas parecen exigentes."),
             (16, 0.8, "mixed", "Valoración Mixta", "Señales mixtas; requiere comparación sectorial."),
             (25, 1.2, "mixed", "Valoración Mixta", "Señales mixtas; requiere comparación sectorial."),
         ]
@@ -800,6 +851,10 @@ class SentimentTests(unittest.TestCase):
                 self.assertEqual(result["valuation_combination"], combination)
                 self.assertEqual(result["valuation_verdict"], verdict)
                 self.assertIn("Technology", result["valuation_interpretation"])
+                self.assertIn(
+                    "sin ajuste sectorial ni cíclico",
+                    result["valuation_interpretation"],
+                )
 
         forward = fundamental_valuation(
             Quote(forward_pe=10, pe_ratio=45, peg_ratio=0.8)
@@ -851,7 +906,10 @@ class SentimentTests(unittest.TestCase):
             self.assertEqual(item["forward_pe"], 18)
             self.assertEqual(item["valuation_per_type"], "Forward PE")
             self.assertEqual(item["valuation_combination"], "Valoración Justa")
-            self.assertEqual(item["valuation_verdict"], "Precio razonable. (Equilibrada).")
+            self.assertEqual(
+                item["valuation_verdict"],
+                "Múltiplos intermedios según esta matriz orientativa.",
+            )
             self.assertEqual(item["sma200_eur"], 95.65)
             self.assertEqual(item["pct_vs_sma200"], 15.0)
         prompt = build_analysis_prompt(
@@ -875,7 +933,7 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("+15.00%", html)
         self.assertIn("PER (TTM)", html)
         self.assertIn("Diagnóstico PER + PEG", html)
-        self.assertIn("Precio razonable. (Equilibrada).", html)
+        self.assertIn("Múltiplos intermedios según esta matriz orientativa.", html)
         self.assertIn("Interpretación y sector", html)
         self.assertIn('id="valuation-filter"', html)
         self.assertIn('data-valuation-category="fair_value"', html)
@@ -1039,7 +1097,18 @@ class SentimentTests(unittest.TestCase):
         )
         self.assertFalse(at_threshold["thesis_alert"])
         self.assertTrue(above_threshold["thesis_alert"])
-        self.assertTrue(value_trap["thesis_alert"])
+        self.assertFalse(value_trap["thesis_alert"])
+
+    def test_floor_ignores_outlier_technical_support_below_ten_percent_of_price(self):
+        status = evaluate_floor_status(
+            "NVDA",
+            140,
+            Quote(extra={"support_3m_eur": 1}),
+            now=datetime(2026, 11, 10, 12, 0, tzinfo=TIMEZONE),
+        )
+
+        self.assertEqual(status["plan_floor_eur"], 136)
+        self.assertEqual(status["extreme_floor_eur"], 126)
 
     @patch("daily_report.yf.download")
     def test_floor_support_uses_three_month_low_and_converts_usd_to_eur(
@@ -1140,7 +1209,7 @@ class SentimentTests(unittest.TestCase):
             ),
         )
 
-    def test_buy_the_dip_rewards_attractive_and_penalizes_risky_valuations(self):
+    def test_buy_the_dip_does_not_score_the_sector_agnostic_valuation_matrix(self):
         base_extra = {
             "pct_from_52w_high": -25,
             "rsi14": 30,
@@ -1173,12 +1242,12 @@ class SentimentTests(unittest.TestCase):
         bargain_score = score_buy_the_dip(bargain)
         trap_score = score_buy_the_dip(trap)
 
-        self.assertEqual(bargain_score["score"], 6)
-        self.assertEqual(bargain_score["details"]["valuation_adjustment"], 1)
-        self.assertIn("La Ganga Ideal", " ".join(bargain_score["reasons"]))
-        self.assertEqual(trap_score["score"], 2)
-        self.assertEqual(trap_score["details"]["valuation_adjustment"], -2)
-        self.assertIn("Trampa de Valor", " ".join(trap_score["reasons"]))
+        self.assertEqual(bargain_score["score"], 5)
+        self.assertEqual(bargain_score["details"]["valuation_adjustment"], 0)
+        self.assertNotIn("La Ganga Ideal", " ".join(bargain_score["reasons"]))
+        self.assertEqual(trap_score["score"], 4)
+        self.assertEqual(trap_score["details"]["valuation_adjustment"], 0)
+        self.assertNotIn("Trampa de Valor", " ".join(trap_score["reasons"]))
 
     def test_buy_the_dip_uses_floor_signal_and_blocks_thesis_deterioration(self):
         report = StockReport(
@@ -1256,6 +1325,27 @@ class SentimentTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_buy_the_dip_does_not_penalize_past_earnings(self):
+        report = StockReport(
+            Company("Dip candidate", "DIP"),
+            quote=Quote(
+                market_date=date(2026, 11, 10),
+                market_timezone=TIMEZONE.key,
+                extra={
+                    "pct_from_52w_high": -25,
+                    "rsi14": 30,
+                    "pct_vs_sma200": -8,
+                    "analyst_upside_pct": 20,
+                    "days_to_earnings": -6,
+                },
+            ),
+        )
+
+        result = score_buy_the_dip(report)
+
+        self.assertFalse(result["details"]["earnings_risk"])
+        self.assertEqual(result["score"], 4)
 
     def test_portfolio_risk_metrics_use_euro_returns_and_yahoo_beta(self):
         sessions = pd.bdate_range("2026-01-01", periods=30)
@@ -1569,7 +1659,7 @@ class SentimentTests(unittest.TestCase):
             StockReport(Company("Example C", None)),
         ]
         summary = executive_summary(reports)
-        self.assertEqual(summary["sentiment_label"], "Neutral")
+        self.assertEqual(summary["sentiment_label"], "Tono textual neutro")
         self.assertEqual(summary["companies_with_news"], 2)
         self.assertEqual(summary["analyst_total"], 2)
         self.assertEqual(summary["headline_count"], 0)
@@ -1820,7 +1910,7 @@ class SentimentTests(unittest.TestCase):
         self.assertIn('<select id="sort-select"', html)
         self.assertNotIn("Ordenada por rendimiento de hoy", html)
         self.assertIn(
-            'data-daily="1.5000" data-peg="0.9000" data-consensus="Compra" data-analysts="12" data-news="Alcista"',
+            'data-daily="1.5000" data-peg="0.9000" data-consensus="Compra" data-analysts="12" data-news="Tono textual positivo"',
             html,
         )
         self.assertIn(
@@ -3182,6 +3272,8 @@ class SentimentTests(unittest.TestCase):
         self.assertIn(("McDonald's", "MDO.SG"), companies)
         self.assertIn(("Indra Sistemas", "IDA.SG"), companies)
         self.assertIn(("SpaceX", "SPX.SG"), companies)
+        self.assertIn(("Lumentum Holdings", "LU2.SG"), companies)
+        self.assertIn(("Modine Manufacturing", "MMF.SG"), companies)
         self.assertIn(("SanDisk", "SNDK"), companies)
         self.assertIn(("Samsung (GDR)", "SMSN.IL"), companies)
         self.assertIn(("Azvalor International", "ES0112611001"), companies)
@@ -3200,6 +3292,18 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(
             next(company.primary_ticker for company in COMPANIES if company.name == "SpaceX"),
             "SPCX",
+        )
+        self.assertEqual(
+            next(company.instrument_type for company in COMPANIES if company.name == "SpaceX"),
+            "equity",
+        )
+        self.assertEqual(
+            next(
+                company.primary_quote_multiplier
+                for company in COMPANIES
+                if company.name == "Samsung (GDR)"
+            ),
+            25.0,
         )
         self.assertEqual(
             next(company.instrument_type for company in COMPANIES if company.name == "Fidelity MSCI World Index"),
@@ -4257,7 +4361,7 @@ class SentimentTests(unittest.TestCase):
         self.assertIn('"url": "https://www.cnbc.com/example"', prompt)
         self.assertIn('"quantity": 2', prompt)
         self.assertIn('"price_eur": 42', prompt)
-        self.assertIn('"global_news_sentiment": "Alcista"', prompt)
+        self.assertIn('"global_news_sentiment": "Tono textual positivo"', prompt)
         self.assertIn('"sector": "Technology"', prompt)
         self.assertIn("3 a 5 mejores candidatas", prompt)
         self.assertIn('"external_ideas"', prompt)
@@ -6972,7 +7076,10 @@ class SentimentTests(unittest.TestCase):
             payload["watchlist"][0]["headlines"][0]["display_title"],
             "Fuertes resultados trimestrales",
         )
-        self.assertEqual(payload["market_summary"]["sentiment_label"], "Alcista")
+        self.assertEqual(
+            payload["market_summary"]["sentiment_label"],
+            "Tono textual positivo",
+        )
         self.assertEqual(payload["market_summary"]["current_quote_count"], 1)
         self.assertEqual(payload["portfolio"]["positions"][0]["asset_class"], "fund")
         self.assertIs(payload["portfolio"]["positions"][0]["quote_is_stale"], False)
@@ -7080,7 +7187,7 @@ class SentimentTests(unittest.TestCase):
             )
             self.assertEqual(
                 item["valuation_verdict"],
-                "Sí, barata por crecimiento.",
+                "PEG bajo según esta matriz; valida el crecimiento.",
             )
             self.assertIn("Technology", item["valuation_interpretation"])
         json.dumps(payload, ensure_ascii=False, allow_nan=False)
@@ -7562,6 +7669,160 @@ class RotationMetricTests(unittest.TestCase):
         )
         self.assertFalse(no_year_report["triggered"])
         self.assertFalse(no_year_report["data_complete"])
+
+    def test_partial_sale_requires_euphoria_or_concentration_and_core_is_protected(self):
+        portfolio = [
+            PortfolioPosition(
+                asset=PortfolioAsset("Example Corp", "EX", 1, 100, "EUR"),
+                prices_eur={"Hoy": 200},
+                current_value_eur=200,
+                price_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                returns_pct={"1Y": 120},
+            ),
+            PortfolioPosition(
+                asset=PortfolioAsset("Other", "OTHER", 1, 100, "EUR"),
+                prices_eur={"Hoy": 100},
+                current_value_eur=100,
+                price_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+            ),
+        ]
+        report = StockReport(
+            Company("Example Corp", "EX"),
+            quote=Quote(
+                current_price_eur=200,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                extra={
+                    "quote_type": "EQUITY",
+                    "sma200_eur": 140,
+                    "pct_vs_sma200": 42.8571,
+                    "all_time_high_eur": 200,
+                },
+                pe_ratio=45,
+                forward_pe=45,
+                peg_ratio=3.0,
+            ),
+        )
+
+        signal = portfolio_sell_signals(
+            portfolio[0],
+            report,
+            portfolio,
+            None,
+            self.now,
+        )
+        self.assertTrue(signal["partial_triggered"])
+        self.assertEqual(signal["partial_sale_pct"], "30-50")
+        self.assertIn("valoración extrema", signal["partial_reasons"])
+
+        weak_report = StockReport(
+            Company("Example Corp", "EX"),
+            quote=Quote(
+                current_price_eur=200,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                extra=report.quote.extra,
+                pe_ratio=20,
+                forward_pe=18,
+                peg_ratio=1.2,
+            ),
+        )
+        weak = portfolio_sell_signals(
+            portfolio[0],
+            weak_report,
+            portfolio,
+            None,
+            self.now,
+        )
+        self.assertTrue(weak["partial_triggered"])
+
+        concentrated_portfolio = [
+            portfolio[0],
+            PortfolioPosition(
+                asset=PortfolioAsset("Other", "OTHER", 1, 20, "EUR"),
+                prices_eur={"Hoy": 20},
+                current_value_eur=20,
+                price_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+            ),
+        ]
+        concentrated = portfolio_sell_signals(
+            concentrated_portfolio[0],
+            weak_report,
+            concentrated_portfolio,
+            None,
+            self.now,
+        )
+        self.assertTrue(concentrated["weight_pct"] > 12)
+        self.assertTrue(concentrated["partial_triggered"])
+
+        core_position = PortfolioPosition(
+            asset=PortfolioAsset("Core MSCI World", "EUNL.DE", 1, 100, "EUR"),
+            prices_eur={"Hoy": 200},
+            returns_pct={"1Y": 120},
+            current_value_eur=200,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        core_report = StockReport(
+            Company("Core MSCI World", "EUNL.DE", instrument_type="etf"),
+            quote=report.quote,
+        )
+        core = portfolio_sell_signals(
+            core_position,
+            core_report,
+            [core_position],
+            None,
+            self.now,
+        )
+        self.assertTrue(core["core_position"])
+        self.assertFalse(core["partial_triggered"])
+        self.assertFalse(core["thesis_triggered"])
+
+    def test_thesis_sale_requires_evidence_and_minimum_value(self):
+        position = PortfolioPosition(
+            asset=PortfolioAsset("Example Corp", "EX", 1, 100, "EUR"),
+            prices_eur={"Hoy": 30},
+            current_value_eur=30,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        report = StockReport(
+            Company("Example Corp", "EX"),
+            quote=Quote(
+                current_price_eur=30,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                forward_pe=-5,
+                pe_ratio=20,
+            ),
+        )
+        thesis = portfolio_sell_signals(
+            position,
+            report,
+            [position],
+            None,
+            self.now,
+        )
+        self.assertTrue(thesis["thesis_triggered"])
+
+        small = PortfolioPosition(
+            asset=PortfolioAsset("Example Corp", "EX", 1, 20, "EUR"),
+            prices_eur={"Hoy": 20},
+            current_value_eur=20,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        no_small_sale = portfolio_sell_signals(
+            small,
+            report,
+            [small],
+            None,
+            self.now,
+        )
+        self.assertFalse(no_small_sale["thesis_triggered"])
 
 
 if __name__ == "__main__":

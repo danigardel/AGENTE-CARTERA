@@ -11,6 +11,7 @@ from agent import (
     find_floor_alerts,
     find_price_alerts,
     find_rotation_alerts,
+    find_sell_alerts,
     load_agent_state,
     run_agent,
     send_price_alerts,
@@ -140,7 +141,7 @@ class AutonomousAgentTests(unittest.TestCase):
         self.assertTrue(send_price_alerts(alerts))
         message = post_mock.call_args.kwargs["json"]["text"]
         self.assertIn(
-            "· Crecimiento a Buen Precio (Sí, barata por crecimiento)",
+            "· Crecimiento a Buen Precio (PEG bajo según esta matriz; valida el crecimiento)",
             message,
         )
 
@@ -505,6 +506,75 @@ class AutonomousAgentTests(unittest.TestCase):
                 self.now,
             ),
             [],
+        )
+
+    def test_sell_alerts_cover_partial_euphoria_and_thesis_deterioration(self):
+        position = PortfolioPosition(
+            asset=PortfolioAsset("EX", "EX", 1, 100, "EUR"),
+            prices_eur={"Hoy": 200},
+            returns_pct={"1Y": 120},
+            current_value_eur=200,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        report = StockReport(
+            Company("EX", "EX"),
+            quote=Quote(
+                current_price_eur=200,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                pe_ratio=45,
+                forward_pe=18,
+                peg_ratio=3.0,
+                extra={
+                    "sma200_eur": 140,
+                    "pct_vs_sma200": 42.8571,
+                    "all_time_high_eur": 200,
+                },
+            ),
+        )
+        state = {"sell_alerts": {}}
+
+        alerts = find_sell_alerts(
+            [position],
+            [report],
+            {},
+            state,
+            self.now,
+        )
+        self.assertEqual(
+            [item["category"] for item in alerts],
+            ["partial_sale"],
+        )
+
+        thesis_state = {"sell_alerts": {}}
+        thesis_report = StockReport(
+            Company("EX", "EX"),
+            quote=Quote(
+                current_price_eur=30,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                pe_ratio=20,
+                forward_pe=-5,
+            ),
+        )
+        thesis_position = PortfolioPosition(
+            asset=PortfolioAsset("EX", "EX", 1, 100, "EUR"),
+            prices_eur={"Hoy": 30},
+            current_value_eur=30,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        thesis_alerts = find_sell_alerts(
+            [thesis_position],
+            [thesis_report],
+            {},
+            thesis_state,
+            self.now,
+        )
+        self.assertEqual(
+            [item["category"] for item in thesis_alerts],
+            ["thesis_sale"],
         )
 
     @patch("agent.requests.post")
