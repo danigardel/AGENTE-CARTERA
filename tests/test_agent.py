@@ -10,6 +10,7 @@ from agent import (
     find_dip_candidate_alerts,
     find_floor_alerts,
     find_price_alerts,
+    find_rotation_alerts,
     load_agent_state,
     run_agent,
     send_price_alerts,
@@ -390,7 +391,8 @@ class AutonomousAgentTests(unittest.TestCase):
         self.assertEqual(text.count("Trampa de Valor"), 1)
 
     @patch("agent.collect_chart_data", return_value=SimpleNamespace(
-        risk_metrics={"annualized_volatility_pct": 12.3}
+        risk_metrics={"annualized_volatility_pct": 12.3},
+        portfolio_calendar_returns={},
     ))
     @patch("agent.analyze_portfolio", return_value=PortfolioAnalysis(
         warning="Narrativa IA no disponible."
@@ -457,6 +459,86 @@ class AutonomousAgentTests(unittest.TestCase):
 
         self.assertEqual(state["alerts"]["EX"]["last_alerted_pct"], -2.5)
         self.assertNotIn("last_drop_pct", state["alerts"]["EX"])
+        self.assertEqual(state["rotation_alerts"], {})
+
+    def test_rotation_alerts_require_all_conditions_and_are_deduplicated(self):
+        position = PortfolioPosition(
+            asset=PortfolioAsset("EX", "EX", 1, 100, "EUR"),
+            prices_eur={"Hoy": 200},
+            current_value_eur=200,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        report = StockReport(
+            Company("EX", "EX"),
+            quote=Quote(
+                current_price_eur=200,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                extra={
+                    "sma200_eur": 140,
+                    "pct_vs_sma200": 42.8571,
+                    "all_time_high_eur": 200,
+                },
+            ),
+        )
+        calendar_returns = {"EX": [{"year": 2025, "return_pct": 100}]}
+        state = {"rotation_alerts": {}}
+
+        alerts = find_rotation_alerts(
+            [position],
+            [report],
+            calendar_returns,
+            state,
+            self.now,
+        )
+
+        self.assertEqual([item["category"] for item in alerts], ["rotation_signal"])
+        self.assertEqual(alerts[0]["calendar_year_return_pct"], 100)
+        state["rotation_alerts"]["EX"] = {"active": True}
+        self.assertEqual(
+            find_rotation_alerts(
+                [position],
+                [report],
+                calendar_returns,
+                state,
+                self.now,
+            ),
+            [],
+        )
+
+    @patch("agent.requests.post")
+    @patch.dict(
+        "os.environ",
+        {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "123"},
+        clear=True,
+    )
+    def test_rotation_alert_telegram_message_is_informative_not_an_order(
+        self,
+        post_mock,
+    ):
+        post_mock.return_value.raise_for_status.return_value = None
+
+        self.assertTrue(
+            send_price_alerts(
+                [
+                    {
+                        "ticker": "EX",
+                        "name": "Example Corp",
+                        "calendar_year": 2025,
+                        "calendar_year_return_pct": 100,
+                        "pct_vs_sma200": 42.86,
+                        "category": "rotation_signal",
+                    }
+                ]
+            )
+        )
+
+        message = post_mock.call_args.kwargs["json"]["text"]
+        self.assertIn("CONDICIONES DE ROTACIÓN OBSERVADAS", message)
+        self.assertIn("100.00% en 2025", message)
+        self.assertIn("42.86% sobre SMA200", message)
+        self.assertIn("no es una orden", message)
 
     def test_floor_alerts_deduplicate_daily_and_telegram_includes_action(self):
         state = {"floor_alerts_today": {}}

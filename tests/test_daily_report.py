@@ -51,6 +51,8 @@ from daily_report import (
     _mentions_ai_excluded_position,
     _model_pool_allows_fallback,
     _market_session_series,
+    _parse_azvalor_nav_xml,
+    _portfolio_calendar_returns,
     _read_gemini_cache,
     _write_gemini_cache,
     _write_gemini_failure_cache,
@@ -112,6 +114,7 @@ from daily_report import (
     portfolio_history_from_transactions,
     _portfolio_transaction_chart_data,
     _portfolio_position_activity_details,
+    portfolio_rotation_signal,
     _consume_fifo_lots,
     collect_reports,
     render_dashboard,
@@ -738,6 +741,7 @@ class SentimentTests(unittest.TestCase):
             "targetMeanPrice": 120.0,
             "fiftyDayAverage": 100.0,
             "twoHundredDayAverage": 150.0,
+            "allTimeHigh": 200.0,
         }
         local_history = pd.DataFrame(
             {"Close": [110.0]},
@@ -762,10 +766,13 @@ class SentimentTests(unittest.TestCase):
         self.assertAlmostEqual(quote.current_price_eur, 110.0)
         self.assertAlmostEqual(quote.target_mean_eur, 108.0)
         self.assertAlmostEqual(quote.extra["analyst_upside_pct"], -1.8)
-        self.assertAlmostEqual(quote.extra["pct_from_52w_high"], -8.3)
+        self.assertAlmostEqual(quote.extra["pct_from_52w_high"], -8.3333)
         self.assertAlmostEqual(quote.extra["pct_above_52w_low"], 37.5)
-        self.assertAlmostEqual(quote.extra["pct_vs_sma50"], 22.2)
-        self.assertAlmostEqual(quote.extra["pct_vs_sma200"], -18.5)
+        self.assertAlmostEqual(quote.extra["pct_vs_sma50"], 22.2222)
+        self.assertAlmostEqual(quote.extra["pct_vs_sma200"], -18.5185)
+        self.assertAlmostEqual(quote.extra["sma200_eur"], 135.0)
+        self.assertAlmostEqual(quote.extra["all_time_high_eur"], 180.0)
+        self.assertAlmostEqual(quote.extra["pct_from_all_time_high"], -38.8889)
 
     def test_rsi14_calculates_and_handles_insufficient_history(self):
         increasing = pd.Series(range(1, 21), dtype="float64")
@@ -826,6 +833,10 @@ class SentimentTests(unittest.TestCase):
                 pe_ratio=25,
                 peg_ratio=1.2,
                 sector="Software",
+                extra={
+                    "sma200_eur": 95.65,
+                    "pct_vs_sma200": 15.0,
+                },
             ),
         )
         position = PortfolioPosition(
@@ -841,6 +852,8 @@ class SentimentTests(unittest.TestCase):
             self.assertEqual(item["valuation_per_type"], "Forward PE")
             self.assertEqual(item["valuation_combination"], "Valoración Justa")
             self.assertEqual(item["valuation_verdict"], "Precio razonable. (Equilibrada).")
+            self.assertEqual(item["sma200_eur"], 95.65)
+            self.assertEqual(item["pct_vs_sma200"], 15.0)
         prompt = build_analysis_prompt(
             inputs,
             datetime(2026, 11, 10, 12, 0, tzinfo=TIMEZONE),
@@ -848,6 +861,8 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("beneficios TTM atípicos", prompt)
         self.assertIn("empresas del mismo sector", prompt)
         self.assertIn('"forward_pe": 18', prompt)
+        self.assertIn('"sma200_eur": 95.65', prompt)
+        self.assertIn('"pct_vs_sma200": 15.0', prompt)
         self.assertIn('"valuation_combination": "Valoración Justa"', prompt)
 
         html = render_dashboard(
@@ -855,6 +870,9 @@ class SentimentTests(unittest.TestCase):
             generated_at=datetime(2026, 11, 10, 12, 0, tzinfo=TIMEZONE),
         )
         self.assertIn("Forward PE", html)
+        self.assertIn("Media 200 sesiones (SMA200)", html)
+        self.assertIn('data-sma200-eur="95.6500"', html)
+        self.assertIn("+15.00%", html)
         self.assertIn("PER (TTM)", html)
         self.assertIn("Diagnóstico PER + PEG", html)
         self.assertIn("Precio razonable. (Equilibrada).", html)
@@ -3144,7 +3162,7 @@ class SentimentTests(unittest.TestCase):
 
     def test_watchlist_matches_updated_company_list(self):
         companies = [(company.name, company.ticker) for company in COMPANIES]
-        self.assertEqual(len(COMPANIES), 57)
+        self.assertEqual(len(COMPANIES), 65)
         self.assertEqual(
             companies[:5],
             [
@@ -3164,6 +3182,11 @@ class SentimentTests(unittest.TestCase):
         self.assertIn(("McDonald's", "MDO.SG"), companies)
         self.assertIn(("Indra Sistemas", "IDA.SG"), companies)
         self.assertIn(("SpaceX", "SPX.SG"), companies)
+        self.assertIn(("SanDisk", "SNDK"), companies)
+        self.assertIn(("Samsung (GDR)", "SMSN.IL"), companies)
+        self.assertIn(("Azvalor International", "ES0112611001"), companies)
+        self.assertNotIn("Smart Overnight Return ETF", {company.name for company in COMPANIES})
+        self.assertNotIn("NASDAQ 100 USD (Acc)", {company.name for company in COMPANIES})
         self.assertNotIn("Nike (B)", {company.name for company in COMPANIES})
         self.assertNotIn("Novo Nordisk (ADR)", {company.name for company in COMPANIES})
         self.assertEqual(
@@ -3177,6 +3200,18 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(
             next(company.primary_ticker for company in COMPANIES if company.name == "SpaceX"),
             "SPCX",
+        )
+        self.assertEqual(
+            next(company.instrument_type for company in COMPANIES if company.name == "Fidelity MSCI World Index"),
+            "index_fund",
+        )
+        self.assertEqual(
+            next(company.instrument_type for company in COMPANIES if company.name == "Azvalor International"),
+            "active_fund",
+        )
+        self.assertEqual(
+            next(company.instrument_type for company in COMPANIES if company.name == "Anthropic"),
+            "private",
         )
         spacex = next(company for company in COMPANIES if company.name == "SpaceX")
         self.assertEqual(spacex.isin, "US84615Q1031")
@@ -7288,6 +7323,245 @@ class SentimentTests(unittest.TestCase):
         self.assertTrue(payload["analysis"]["is_stale"])
         self.assertIn("no ejecutó Gemini", payload["analysis"]["warning"])
         self.assertEqual(payload["alerts_today"], [])
+
+
+class RotationMetricTests(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 11, 17, 12, 0, tzinfo=TIMEZONE)
+        self.position = PortfolioPosition(
+            asset=PortfolioAsset("Example Corp", "EX", 1, 100, "EUR"),
+            prices_eur={"Hoy": 200},
+            current_value_eur=200,
+            price_date=self.now.date(),
+            market_timezone=TIMEZONE.key,
+        )
+        self.report = StockReport(
+            Company("Example Corp", "EX"),
+            quote=Quote(
+                current_price_eur=200,
+                market_date=self.now.date(),
+                market_timezone=TIMEZONE.key,
+                extra={
+                    "sma200_eur": 140,
+                    "pct_vs_sma200": 42.8571,
+                    "all_time_high_eur": 200,
+                },
+            ),
+        )
+        self.calendar_returns = [{"year": 2025, "return_pct": 100.0}]
+
+    def test_calendar_returns_use_complete_years_since_position_started(self):
+        transactions = [
+            PortfolioTransaction(
+                trade_date=date(2024, 6, 15),
+                ticker="EX",
+                name="Example Corp",
+                side="BUY",
+                quantity=1,
+                price_eur=10,
+                currency="EUR",
+            ),
+            PortfolioTransaction(
+                trade_date=date(2024, 12, 1),
+                ticker="EX",
+                name="Example Corp",
+                side="BUY",
+                quantity=1,
+                price_eur=15,
+                currency="EUR",
+            ),
+            PortfolioTransaction(
+                trade_date=date(2024, 12, 15),
+                ticker="EX",
+                name="Example Corp",
+                side="SELL",
+                quantity=1,
+                price_eur=20,
+                currency="EUR",
+            ),
+        ]
+        price_history = [
+            (date(2024, 6, 14), 9.0),
+            (date(2024, 6, 15), 10.0),
+            (date(2024, 12, 31), 20.0),
+            (date(2025, 12, 31), 30.0),
+        ]
+
+        returns = _portfolio_calendar_returns(
+            "EX",
+            price_history,
+            transactions,
+            date(2026, 1, 1),
+        )
+
+        self.assertEqual([item["year"] for item in returns], [2024, 2025])
+        self.assertEqual([item["return_pct"] for item in returns], [60.0, 50.0])
+
+    def test_azvalor_nav_parser_reads_and_orders_official_xml_history(self):
+        payload = b"""<?xml version="1.0"?>
+        <Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet">
+          <Worksheet><Table>
+            <Row><Cell><Data>Fecha</Data></Cell><Cell><Data>VL</Data></Cell></Row>
+            <Row><Cell><Data>02/01/2025</Data></Cell><Cell><Data>120.25</Data></Cell></Row>
+            <Row><Cell><Data>01/01/2025</Data></Cell><Cell><Data>119.50</Data></Cell></Row>
+          </Table></Worksheet>
+        </Workbook>"""
+
+        history = _parse_azvalor_nav_xml(payload)
+
+        self.assertEqual(
+            history,
+            [(date(2025, 1, 1), 119.5), (date(2025, 1, 2), 120.25)],
+        )
+
+    def test_azvalor_quote_calculates_sma200_from_public_nav_history(self):
+        first_date = date(2025, 1, 1)
+        rows = "".join(
+            "<Row><Cell><Data>"
+            f"{(first_date + timedelta(days=index)).strftime('%d/%m/%Y')}"
+            "</Data></Cell><Cell><Data>"
+            f"{100 + index}</Data></Cell></Row>"
+            for index in range(200)
+        )
+        payload = (
+            '<?xml version="1.0"?>'
+            '<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet">'
+            f"<Worksheet><Table><Row><Cell><Data>Fecha</Data></Cell>"
+            f"<Cell><Data>VL</Data></Cell></Row>{rows}</Table></Worksheet></Workbook>"
+        ).encode()
+        response = SimpleNamespace(
+            content=payload,
+            raise_for_status=lambda: None,
+        )
+        company = next(
+            company for company in COMPANIES
+            if company.name == "Azvalor International"
+        )
+
+        with patch("daily_report.requests.get", return_value=response):
+            quote = fetch_quote(company)
+
+        self.assertEqual(quote.current_price_eur, 299)
+        self.assertEqual(quote.extra["sma200_eur"], 199.5)
+        self.assertAlmostEqual(quote.extra["pct_vs_sma200"], 49.8747)
+        self.assertEqual(quote.extra["all_time_high_eur"], 299)
+
+    def test_etf_sma200_falls_back_to_200_daily_closes(self):
+        now = datetime.now(TIMEZONE)
+        current_history = pd.DataFrame(
+            {"Close": [300.0]},
+            index=pd.DatetimeIndex([now]),
+        )
+        daily_history = pd.DataFrame(
+            {"Close": range(1, 201)},
+            index=pd.date_range(end=now.date(), periods=200, freq="D"),
+        )
+
+        def ticker_factory(_symbol):
+            return SimpleNamespace(
+                get_info=lambda: {
+                    "currency": "EUR",
+                    "quoteType": "ETF",
+                    "currentPrice": 300.0,
+                    "regularMarketPrice": 300.0,
+                },
+                history=lambda **kwargs: (
+                    daily_history
+                    if kwargs.get("period") == "2y"
+                    else current_history
+                ),
+            )
+
+        with patch("daily_report.yf.Ticker", side_effect=ticker_factory):
+            quote = fetch_quote(
+                Company("Example ETF", "ETF.DE", instrument_type="etf")
+            )
+
+        self.assertEqual(quote.extra["sma200_eur"], 100.5)
+        self.assertAlmostEqual(quote.extra["pct_vs_sma200"], 198.5075)
+
+    def test_rotation_signal_requires_all_conditions_and_live_data(self):
+        signal = portfolio_rotation_signal(
+            self.position,
+            self.report,
+            self.calendar_returns,
+            self.now,
+        )
+        self.assertTrue(signal["triggered"])
+
+        failing_quotes = [
+            {"pct_vs_sma200": 40.0, "all_time_high_eur": 200},
+            {"pct_vs_sma200": 42.8571, "all_time_high_eur": 200.01},
+        ]
+        for extra in failing_quotes:
+            with self.subTest(extra=extra):
+                report = StockReport(
+                    self.report.company,
+                    quote=Quote(
+                        current_price_eur=200,
+                        market_date=self.now.date(),
+                        market_timezone=TIMEZONE.key,
+                        extra={"sma200_eur": 140, **extra},
+                    ),
+                )
+                self.assertFalse(
+                    portfolio_rotation_signal(
+                        self.position,
+                        report,
+                        self.calendar_returns,
+                        self.now,
+                    )["triggered"]
+                )
+
+        self.assertFalse(
+            portfolio_rotation_signal(
+                self.position,
+                self.report,
+                [{"year": 2025, "return_pct": 99.99}],
+                self.now,
+            )["triggered"]
+        )
+
+        stale_report = StockReport(
+            self.report.company,
+            quote=Quote(
+                current_price_eur=200,
+                market_date=date(2026, 11, 16),
+                market_timezone=TIMEZONE.key,
+                extra=self.report.quote.extra,
+            ),
+        )
+        self.assertFalse(
+            portfolio_rotation_signal(
+                self.position,
+                stale_report,
+                self.calendar_returns,
+                self.now,
+            )["triggered"]
+        )
+
+    def test_rotation_signal_excludes_funds_and_requires_a_complete_year(self):
+        fund_report = StockReport(
+            Company("Index fund", "FUND", instrument_type="etf"),
+            quote=self.report.quote,
+        )
+        self.assertFalse(
+            portfolio_rotation_signal(
+                self.position,
+                fund_report,
+                self.calendar_returns,
+                self.now,
+            )["eligible"]
+        )
+
+        no_year_report = portfolio_rotation_signal(
+            self.position,
+            self.report,
+            [{"year": 2026, "return_pct": 150.0}],
+            self.now,
+        )
+        self.assertFalse(no_year_report["triggered"])
+        self.assertFalse(no_year_report["data_complete"])
 
 
 if __name__ == "__main__":

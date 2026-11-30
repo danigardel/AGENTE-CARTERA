@@ -34,6 +34,7 @@ from daily_report import (
     load_portfolio_activity,
     load_portfolio_transactions,
     portfolio_assets_from_transactions,
+    portfolio_rotation_signal,
     portfolio_transactions_from_activity,
 )
 
@@ -45,12 +46,14 @@ STATE_FILE = Path(os.getenv("AGENT_STATE_PATH", "agent_state.json"))
 def _empty_state(
     local_date: str,
     last_manual_shot_quincena: str | None = None,
+    rotation_alerts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     state = {
         "date": local_date,
         "alerts": {},
         "dip_candidates": {},
         "floor_alerts_today": {},
+        "rotation_alerts": rotation_alerts or {},
     }
     if last_manual_shot_quincena:
         state["last_manual_shot_quincena"] = last_manual_shot_quincena
@@ -65,6 +68,18 @@ def _validated_quincena_marker(value: Any) -> str | None:
     except ValueError:
         return None
     return value if marker_date.day in {1, 16} else None
+
+
+def _validated_rotation_alerts(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        ticker: {"active": True}
+        for ticker, item in value.items()
+        if isinstance(ticker, str)
+        and isinstance(item, dict)
+        and item.get("active") is True
+    }
 
 
 def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
@@ -85,6 +100,7 @@ def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
         return _empty_state(
             local_date,
             previous_manual_shot,
+            _validated_rotation_alerts(value.get("rotation_alerts", {})),
         )
     alerts = value.get("alerts")
     if not isinstance(alerts, dict):
@@ -159,6 +175,9 @@ def load_agent_state(path: Path, local_date: str) -> dict[str, Any]:
         "alerts": normalized_alerts,
         "dip_candidates": normalized_dip_candidates,
         "floor_alerts_today": normalized_floor_alerts,
+        "rotation_alerts": _validated_rotation_alerts(
+            value.get("rotation_alerts", {})
+        ),
         **(
             {"last_manual_shot_quincena": last_manual_shot_quincena}
             if last_manual_shot_quincena
@@ -428,6 +447,67 @@ def find_floor_alerts(
     return alerts
 
 
+def find_rotation_alerts(
+    portfolio: list[PortfolioPosition],
+    reports: list[StockReport],
+    calendar_returns: dict[str, list[dict[str, Any]]],
+    state: dict[str, Any],
+    now: datetime,
+) -> list[dict[str, Any]]:
+    tracked = state.setdefault("rotation_alerts", {})
+    reports_by_ticker = {
+        report.company.ticker: report
+        for report in reports
+        if report.company.ticker
+    }
+    reports_by_name = {
+        report.company.name.casefold(): report for report in reports
+    }
+    held_tickers = {position.asset.ticker for position in portfolio}
+    alerts = []
+    for ticker in list(tracked):
+        if ticker not in held_tickers:
+            tracked.pop(ticker, None)
+
+    for position in portfolio:
+        ticker = position.asset.ticker
+        report = reports_by_ticker.get(ticker) or reports_by_name.get(
+            position.asset.name.casefold()
+        )
+        signal = portfolio_rotation_signal(
+            position,
+            report,
+            calendar_returns.get(ticker, []),
+            now,
+        )
+        if not signal["eligible"]:
+            tracked.pop(ticker, None)
+            continue
+        if not signal["data_complete"] or not signal["market_data_current"]:
+            continue
+        if not signal["triggered"]:
+            tracked.pop(ticker, None)
+            continue
+        if ticker in tracked:
+            continue
+        alerts.append(
+            {
+                "ticker": ticker,
+                "name": position.asset.name,
+                "current_price_eur": (
+                    report.quote.current_price_eur
+                    if report is not None
+                    else position.prices_eur.get("Hoy")
+                ),
+                "category": "rotation_signal",
+                "calendar_year": signal["calendar_year"],
+                "calendar_year_return_pct": signal["calendar_year_return_pct"],
+                "pct_vs_sma200": signal["pct_vs_sma200"],
+            }
+        )
+    return alerts
+
+
 def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
     if not alerts:
         return False
@@ -457,6 +537,7 @@ def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
         ("watchlist_rise", "🚀 SUBIDAS EN SEGUIMIENTO:"),
         ("dip_candidate", "🎯 CANDIDATAS BUY THE DIP:"),
         ("price_floor", "🧱 PRECIOS SUELO:"),
+        ("rotation_signal", "🔄 CONDICIONES DE ROTACIÓN OBSERVADAS:"),
     )
     lines: list[str] = []
     for category, heading in headings:
@@ -509,6 +590,15 @@ def send_price_alerts(alerts: list[dict[str, Any]]) -> bool:
                 lines.append(
                     f"- {alert['name']} ({alert['ticker']}): "
                     f"score {score}/{max_score} · {reasons}{valuation_label}"
+                )
+                continue
+            if category == "rotation_signal":
+                lines.append(
+                    f"- {alert['name']} ({alert['ticker']}): "
+                    f"{alert['calendar_year_return_pct']:+.2f}% en "
+                    f"{alert['calendar_year']} · "
+                    f"{alert['pct_vs_sma200']:+.2f}% sobre SMA200 · ATH. "
+                    "Aviso informativo para revisión manual; no es una orden."
                 )
                 continue
             daily_change = alert["daily_change_pct"]
@@ -600,15 +690,14 @@ def run_agent(
             "Usa PORTFOLIO_TRANSACTIONS_CSV o portfolio_activity.json, no ambos."
         )
     if transaction_path:
-        assets = portfolio_assets_from_transactions(
-            load_portfolio_transactions(Path(transaction_path))
-        )
+        transactions = load_portfolio_transactions(Path(transaction_path))
+        assets = portfolio_assets_from_transactions(transactions)
     elif activity_path.is_file():
         activities = load_portfolio_activity(activity_path)
-        assets = portfolio_assets_from_transactions(
-            portfolio_transactions_from_activity(activities)
-        )
+        transactions = portfolio_transactions_from_activity(activities)
+        assets = portfolio_assets_from_transactions(transactions)
     else:
+        transactions = []
         assets = PORTFOLIO
     portfolio = fetch_portfolio(assets)
     enrich_reports_with_rsi14(reports)
@@ -620,11 +709,13 @@ def run_agent(
         last_manual_shot_quincena=state.get("last_manual_shot_quincena"),
     )
     limit_floor_manual_shots(floor_statuses)
-    risk_data = collect_chart_data(
+    chart_data = collect_chart_data(
         reports,
         portfolio,
+        transactions,
         risk_only=True,
-    ).risk_metrics
+    )
+    risk_data = chart_data.risk_metrics
     price_alerts = find_price_alerts(
         portfolio,
         reports,
@@ -650,7 +741,14 @@ def run_agent(
         floor_statuses,
         state,
     )
-    alerts = [*price_alerts, *dip_alerts, *floor_alerts]
+    rotation_alerts = find_rotation_alerts(
+        portfolio,
+        reports,
+        chart_data.portfolio_calendar_returns,
+        state,
+        now,
+    )
+    alerts = [*price_alerts, *dip_alerts, *floor_alerts, *rotation_alerts]
     if alerts and send_price_alerts(alerts):
         for alert in alerts:
             if alert["category"] == "dip_candidate":
@@ -667,6 +765,9 @@ def run_agent(
                 }
                 if alert["action_code"] == "manual_shot":
                     state["last_manual_shot_quincena"] = alert["fortnight_key"]
+                continue
+            if alert["category"] == "rotation_signal":
+                state["rotation_alerts"][alert["ticker"]] = {"active": True}
                 continue
             state["alerts"][alert["ticker"]] = {
                 "last_alerted_pct": alert["daily_change_pct"],

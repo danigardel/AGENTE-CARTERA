@@ -1,6 +1,6 @@
 # Estado de arquitectura
 
-Última actualización: 3 de noviembre de 2026.
+Última actualización: 17 de noviembre de 2026.
 
 ## Componentes y flujo de datos
 
@@ -22,11 +22,13 @@
   análisis válido y puede enviarlo por Telegram. Las claves se configuran como
   secretos/variables locales; no se guardan en los datos públicos.
 - Los workflows de GitHub Actions publican el dashboard en Pages y ejecutan el
-  agente por separado. La ejecución del agente puede tardar; al persistir un
-  análisis nuevo se programa una generación posterior del dashboard. El
-  CronJob externo lanza el workflow del agente mediante `workflow_dispatch`;
-  el workflow del dashboard se activa al completarse correctamente el agente
-  y publica el sitio estático en la rama `gh-pages`.
+  agente por separado. Dos CronJobs externos inician `daily_report.yml` cada
+  cinco minutos y `portfolio_agent.yml` cada 30 minutos por
+  `workflow_dispatch`; los eventos `schedule` de GitHub Actions están
+  desactivados. La ejecución del agente puede tardar; al persistir un análisis
+  nuevo se programa además una generación posterior del dashboard. El workflow
+  del dashboard se activa por `workflow_run` al completarse correctamente el
+  agente y publica el sitio estático en la rama `gh-pages`.
 - La pestaña opcional «Asistente IA» del dashboard estático puede conectarse a
   `chat_service/`, un backend independiente para Cloud Run. Este verifica
   tokens OAuth de Google, autoriza una dirección de correo permitida y limita
@@ -101,6 +103,17 @@
 - Distancias a máximos de 52 semanas y medias móviles y potencial de analistas
   se recalculan respecto al precio actual en EUR, convirtiendo a la divisa
   original de cada referencia fundamental cuando sea necesario.
+- La SMA200 representa la media de 200 cierres de sesión. Se usa el dato
+  `twoHundredDayAverage` de Yahoo cuando está disponible; para ETF y fondos
+  indexados se calcula desde los últimos 200 cierres, y Azvalor International
+  desde sus últimos 200 valores liquidativos del feed público de la gestora.
+  Los valores se normalizan a EUR y se guardan con cuatro decimales; la
+  interfaz los muestra con dos. Si falta historial suficiente, no se inventa
+  la métrica. La distancia al precio es contexto descriptivo, no predicción.
+- `COMPANIES` clasifica instrumentos como acciones, ETF, fondos indexados,
+  fondos activos o empresas privadas. Los fondos y activos privados no reciben
+  valoración PER/PEG como si fueran empresas cotizadas ni señales de rotación
+  diseñadas para acciones.
 - MercadoLibre se presenta de forma consistente como `MLB1.SG` (EUR), con
   `MELI` como ticker matriz. Ambos identificadores permanecen excluidos del
   análisis IA de posiciones, junto con los ETF excluidos configurados en
@@ -128,6 +141,17 @@
   mixtas o de riesgo y ajusta la puntuación/razones de Buy the Dip. El
   diagnóstico es orientativo: no clasifica ETF/fondos ni datos incompletos, y
   exige comparar múltiplos con empresas del mismo sector.
+- La señal informativa de rotación de una posición exige, a la vez, un
+  rendimiento propio de al menos 100 % en algún año natural ya finalizado,
+  una distancia estrictamente superior al 40 % sobre la SMA200 y una
+  cotización en el máximo histórico. El rendimiento anual se calcula con el
+  valor de la posición, compras, ventas y costes registrados en ese año, no
+  con la variación general del ticker; el año en curso no cuenta. Se exige una
+  cotización vigente y datos suficientes. La ficha de la posición se actualiza
+  con cotizaciones en vivo y el agente notifica una nueva entrada en esas
+  condiciones por Telegram, con deduplicación persistente. Es un aviso para
+  revisión manual, no una recomendación ni una orden; no se aplica a
+  fondos/ETF ni a empresas privadas.
 - El diagnóstico de valoración se exporta en las fichas y `market_data.json`,
   llega al prompt IA y acompaña alertas de precios y candidatas Buy the Dip
   cuando existen PER y PEG positivos. Los beneficios TTM atípicos pueden
@@ -144,6 +168,13 @@
 
 - Mantener el dashboard Python y sus mapas de calor como superficie principal;
   no sustituirlos por el prototipo React.
+- La idea de un agente autónomo persistente que reaccione a un feed de mercado
+  en tiempo real queda anotada como opción futura, no implementada. El agente
+  actual procesa ejecuciones periódicas de los CronJobs externos de 5 y 30
+  minutos; no mantiene una conexión WebSocket continua ni envía órdenes.
+  Cualquier evolución debe empezar en modo informativo/paper trading, con
+  controles de riesgo deterministas, auditoría y aprobación humana antes de
+  considerar ejecución.
 - No modificar ni leer archivos locales de credenciales para tareas de código,
   ni incluir claves en commits, prompts, JSON o artefactos publicados.
 - No hacer commit o push sin solicitud explícita. Si se solicita publicar,
@@ -166,6 +197,6 @@ La suite específica del informe se ejecuta con:
 python -m unittest discover -s tests -p test_daily_report.py
 ```
 
-En la validación del 3 de noviembre de 2026, con MercadoLibre ya alineado a
-`MLB1.SG`, pasaron las 133 pruebas. Repetir la suite tras cambios posteriores
-antes de publicar.
+En la validación del 17 de noviembre de 2026 pasaron las 173 pruebas de
+`test_daily_report.py` y las 17 de `test_agent.py`. Repetir las suites tras
+cambios posteriores antes de publicar.
