@@ -116,6 +116,12 @@ Flujo de ejecución de alto nivel:
 7. El motor de Precios Suelo integra cotización vigente, SMA200/máximo de 52 semanas o Low de tres meses, conversión EUR/USD y pesos de cartera. Publica el diagnóstico en HTML/JSON, Buy the Dip, análisis IA y Telegram.
 8. render_dashboard() genera la página HTML completa con tarjetas, controles y scripts de navegador.
 
+Contraste web y Telegram del análisis IA
+
+- Antes de crear el prompt, analyze_portfolio() intenta consultar Bing News RSS y, para tickers estadounidenses elegibles, la tabla pública de Finviz. Compara los titulares recibidos con Yahoo/Google News y contrasta Forward P/E, PEG, RSI(14), precio objetivo y fecha de resultados cuando hay datos. Las discrepancias de Forward P/E, PEG y objetivo superiores al 10 % se señalan en web_verification; si falla una fuente, se registra un aviso y el análisis continúa.
+- El contraste tiene timeouts (4, 8), concurrencia acotada, límite de respuesta y compactación en perfiles/reducción del prompt. No usa API keys ni Google Search Grounding. La versión de prompt es 11.
+- El mensaje del bot de análisis IA se formatea como HTML escapado, sustituye tickers por nombres y se divide entre bloques completos. Solo ante errores Telegram de parseo HTML, se reintenta una vez el fragmento como texto plano. La cadena de proveedores, el esquema JSON y el bot independiente de alertas de precios se conservan.
+
 `agent.py` ejecuta la automatización reactiva: carga cartera y watchlist, consulta precios y envía un único mensaje con caídas/subidas de cartera y subidas de watchlist cuando superan `ALERT_DROP_PCT`. Ignora datos stale, excluye tickers ya presentes en cartera de la categoría de seguimiento, deduplica por ticker/fecha y reavisa si el movimiento se intensifica en la misma dirección al menos 1 punto porcentual.
 
 `ai_providers.py` implementa proveedores Gemini y OpenAI-compatible con `requests`, clasificación de errores, reintentos con backoff exponencial y jitter, `Retry-After`, circuit breaker persistente y protección anti-coste para OpenRouter. GitHub Models fue retirado el 30/07/2026; no es una opción.
@@ -224,12 +230,25 @@ Límites de confianza
 
 “Sin errores” se refiere a esas comprobaciones; no implica que todas las fuentes externas estén siempre disponibles ni que las cotizaciones sean tiempo real.
 
+Actualización del asistente web — 15/11/2026
+
+- Commit `8786f94` (`Añade grounding RSS al asistente web`) está publicado en `origin/main`. En la última verificación, `main` estaba sincronizada con `origin/main` y no había cambios versionados pendientes.
+- El backend añade `get_company_news(ticker)`: acepta nombres y tickers que existan en `watchlist` o en las posiciones publicadas; reutiliza las noticias de empresa incluidas en `market_data.json` si al menos un titular tiene menos de seis horas; si no, consulta Google News RSS.
+- No se creó otro archivo ni se duplicó el guardado de titulares: `daily_report.py` ya los exporta en `market_data.json` y el workflow de Pages genera esa instantánea.
+- Límites de la consulta RSS: hasta 5 titulares, un máximo de 2 peticiones RSS externas por solicitud HTTP de chat, caché en memoria de 15 minutos, respuesta/feed limitado a 512 KiB, timeout HTTP y enlaces de noticias solo HTTPS. Los titulares se deduplican por texto. El estado distingue noticias recientes guardadas, resultados RSS, ausencia de resultados, error y límite alcanzado; ante un error se conservan los titulares publicados disponibles.
+- La interfaz convierte URLs HTTPS de las respuestas en enlaces seguros (`noopener noreferrer`) y permite que direcciones largas ajusten el texto sin desbordar en móvil. No interpreta HTML/Markdown generado por el modelo.
+- No se añadió Google Search Grounding ni dependencias/credenciales. RSS no incurre en un cargo de la herramienta Google Search; Gemini sigue consumiendo tokens y cuotas, y el coste total depende del modelo, la clave y la facturación.
+- Validación del cambio: 11 pruebas de `chat_service/tests`, 165 de `tests/test_daily_report.py`, comprobación sintáctica Python/Pylance y JavaScript, y `git diff --check`, todo correcto.
+- El commit se subió a GitHub, pero en esta sesión no se desplegó ni verificó una nueva revisión de Cloud Run ni se ejecutó el workflow de Pages. Para activar esta versión, comprobar el backend Cloud Run y publicar el dashboard con el workflow documentado en README.
+- Los archivos locales sin seguimiento que podían contener credenciales o datos privados quedaron fuera del commit y del push; no se inspeccionaron ni modificaron.
+
 6. ACTIVACIÓN PENDIENTE DEL ASISTENTE WEB
 
-El dashboard y el backend del chat están preparados en el código del proyecto,
-pero el usuario final todavía debe completar la configuración de Cloud Run,
-Secret Manager, OAuth y las variables de GitHub Actions. La guía con los pasos
-y comandos de Cloud Shell está en la sección «Activar el Asistente IA en la
-web» de `README.md`. Tras publicar el código en `main`, desplegar Cloud Run y
-ejecutar `Daily stock report`, se puede usar el asistente desde Pages en
-ordenador o móvil; no se necesita iniciar procesos en un ordenador personal.
+La integración está publicada en `main`, pero no se verificó en esta sesión si
+el usuario ya completó previamente Cloud Run, Secret Manager, OAuth y las
+variables de GitHub Actions. Tampoco se desplegó la nueva revisión de
+`chat_service/` ni se ejecutó el workflow de Pages después del commit
+`8786f94`. Si la infraestructura ya está configurada, desplegar/actualizar
+Cloud Run y ejecutar `Daily stock report`; si aún no, seguir primero la guía de
+«Activar el Asistente IA en la web» de `README.md`. Después se podrá usar desde
+Pages en ordenador o móvil, sin iniciar procesos en un ordenador personal.

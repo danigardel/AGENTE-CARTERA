@@ -18,6 +18,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, time as datetime_time, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, Sequence
@@ -107,7 +108,7 @@ MACRO_FEEDS = (
     ("Investing.com España", "https://es.investing.com/rss/news.rss"),
 )
 TARGET_HOURS = (0, 9, 12, 15, 18, 21)
-AI_ANALYSIS_PROMPT_VERSION = 10
+AI_ANALYSIS_PROMPT_VERSION = 11
 BUY_THE_DIP_SCORE_THRESHOLD = 3
 ROTATION_MIN_CALENDAR_RETURN_PCT = 100.0
 ROTATION_MIN_SMA200_PREMIUM_PCT = 40.0
@@ -128,6 +129,16 @@ MAX_HEADLINES = 8
 MAX_GEMINI_NEWS_ITEMS = 200
 MAX_MARKET_RADAR_ITEMS = 400
 MAX_WORKERS = 8
+WEB_VERIFICATION_TIMEOUT = (4, 8)
+WEB_VERIFICATION_MAX_COMPANIES = 16
+WEB_VERIFICATION_MAX_WORKERS = 8
+WEB_VERIFICATION_MAX_HEADLINES = 3
+WEB_VERIFICATION_MAX_RESPONSE_BYTES = 512 * 1024
+WEB_VERIFICATION_DISCREPANCY_THRESHOLD_PCT = 10.0
+WEB_VERIFICATION_USER_AGENT = (
+    "Mozilla/5.0 (compatible; AGENTE-CARTERA/1.0; "
+    "+https://github.com/danigardel/AGENTE-CARTERA)"
+)
 LIVE_QUOTES_POLL_INTERVAL_MS = 15_000
 LIVE_QUOTES_MAX_TICKERS_PER_REQUEST = 10
 LS_QUOTE_URL = "https://www.ls-tc.de/_rpc/json/instrument/chart/dataForInstrument"
@@ -283,6 +294,8 @@ class Quote:
     price_ticker: str | None = None
     fx_rate: float | None = None
     intraday_series: list[tuple[datetime, float]] = field(default_factory=list)
+    target_mean_native: float | None = None
+    target_currency: str | None = None
 
 
 @dataclass
@@ -1198,6 +1211,549 @@ def _clean_feed_text(value: Any) -> str:
     )
 
 
+class _FinvizSnapshotParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._snapshot_depth = 0
+        self._in_cell = False
+        self._cell_parts: list[str] = []
+        self.cells: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            attributes = dict(attrs)
+            classes = set((attributes.get("class") or "").split())
+            if self._snapshot_depth or "snapshot-table2" in classes:
+                self._snapshot_depth += 1
+        elif tag == "td" and self._snapshot_depth:
+            self._in_cell = True
+            self._cell_parts = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "td" and self._in_cell:
+            self.cells.append(" ".join(" ".join(self._cell_parts).split()))
+            self._in_cell = False
+        elif tag == "table" and self._snapshot_depth:
+            self._snapshot_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._in_cell:
+            self._cell_parts.append(data)
+
+
+def _web_number(value: Any) -> float | None:
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return None
+    text = str(value).strip().replace(",", "")
+    match = re.search(r"[-+]?\d+(?:\.\d+)?", text)
+    if not match:
+        return None
+    return _finite_float(match.group(0))
+
+
+def _headline_key(title: str) -> str:
+    normalized = unicodedata.normalize("NFKD", _clean_feed_text(title))
+    normalized = "".join(
+        character for character in normalized
+        if not unicodedata.combining(character)
+    )
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", normalized.casefold()).split())
+
+
+def _is_duplicate_headline(title: str, existing_titles: Sequence[str]) -> bool:
+    key = _headline_key(title)
+    if not key:
+        return True
+    tokens = set(key.split())
+    for existing_title in existing_titles:
+        existing_key = _headline_key(existing_title)
+        if key == existing_key:
+            return True
+        if min(len(key), len(existing_key)) >= 24 and (
+            key in existing_key or existing_key in key
+        ):
+            return True
+        existing_tokens = set(existing_key.split())
+        union = tokens | existing_tokens
+        if union and len(tokens & existing_tokens) / len(union) >= 0.85:
+            return True
+    return False
+
+
+def _read_bounded_web_response(response: Any) -> bytes:
+    limit = WEB_VERIFICATION_MAX_RESPONSE_BYTES
+    if not isinstance(response, requests.Response):
+        content = response.content
+        if len(content) > limit:
+            raise ValueError("la respuesta supera el límite de tamaño")
+        return content
+    chunks: list[bytes] = []
+    total_bytes = 0
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        if not chunk:
+            continue
+        total_bytes += len(chunk)
+        if total_bytes > limit:
+            raise ValueError("la respuesta supera el límite de tamaño")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fetch_bing_news_verification(
+    company: Company,
+    existing_titles: Sequence[str],
+) -> tuple[list[dict[str, str]], str]:
+    url = "https://www.bing.com/news/search"
+    query = (
+        f'"{company.name}" '
+        "(stock OR earnings OR guidance OR shares)"
+    )
+    try:
+        response = requests.get(
+            url,
+            params={"q": query, "format": "rss"},
+            headers={"User-Agent": WEB_VERIFICATION_USER_AGENT},
+            timeout=WEB_VERIFICATION_TIMEOUT,
+            stream=True,
+        )
+        response.raise_for_status()
+        content = _read_bounded_web_response(response)
+        feed = feedparser.parse(content)
+        entries = feed.entries
+    except (
+        requests.RequestException,
+        AttributeError,
+        TypeError,
+        ValueError,
+    ) as error:
+        logging.warning(
+            "No se pudo contrastar Bing News RSS para %s (%s): %s",
+            company.name,
+            company.ticker,
+            type(error).__name__,
+        )
+        return [], "error"
+    finally:
+        close = getattr(locals().get("response"), "close", None)
+        if callable(close):
+            close()
+
+    headlines: list[dict[str, str]] = []
+    seen_titles = list(existing_titles)
+    for entry in entries:
+        title = _clean_feed_text(getattr(entry, "title", ""))
+        link = str(getattr(entry, "link", "")).strip()
+        try:
+            published = _parse_published(entry)
+            parsed_url = urlsplit(link)
+        except (OverflowError, OSError, TypeError, ValueError):
+            continue
+        if (
+            not title
+            or published is None
+            or parsed_url.scheme not in {"http", "https"}
+            or not parsed_url.netloc
+            or _is_duplicate_headline(title, seen_titles)
+        ):
+            continue
+        source_value = getattr(entry, "source", None)
+        source = (
+            source_value.get("title")
+            if isinstance(source_value, dict)
+            else getattr(source_value, "title", None)
+        )
+        headlines.append(
+            {
+                "title": title[:240],
+                "source": _clean_feed_text(source or "Bing News RSS")[:100],
+                "published": published.isoformat(),
+                "url": link[:500],
+            }
+        )
+        seen_titles.append(title)
+        if len(headlines) >= WEB_VERIFICATION_MAX_HEADLINES:
+            break
+    if getattr(feed, "bozo", False):
+        logging.warning(
+            "El RSS de Bing para %s tenía un formato inesperado; se usan sus "
+            "entradas legibles.",
+            company.name,
+        )
+        return headlines, "partial"
+    return headlines, "ok"
+
+
+def _fetch_finviz_metrics(ticker: str) -> tuple[dict[str, Any], str]:
+    url = f"https://finviz.com/quote.ashx?{urlencode({'t': ticker})}"
+    try:
+        response = requests.get(
+            url,
+            headers={"User-Agent": WEB_VERIFICATION_USER_AGENT},
+            timeout=WEB_VERIFICATION_TIMEOUT,
+            stream=True,
+        )
+        response.raise_for_status()
+        content = _read_bounded_web_response(response)
+        parser = _FinvizSnapshotParser()
+        parser.feed(content.decode("utf-8", errors="replace"))
+    except (
+        requests.RequestException,
+        AttributeError,
+        UnicodeError,
+        ValueError,
+    ) as error:
+        logging.warning(
+            "No se pudieron contrastar métricas Finviz de %s: %s",
+            ticker,
+            type(error).__name__,
+        )
+        return {}, "error"
+    finally:
+        close = getattr(locals().get("response"), "close", None)
+        if callable(close):
+            close()
+
+    labels = {
+        "forward p/e": "forward_pe",
+        "peg": "peg",
+        "rsi (14)": "rsi14",
+        "target price": "target_price",
+        "earnings": "earnings_date",
+    }
+    metrics: dict[str, Any] = {}
+    for index in range(0, len(parser.cells) - 1, 2):
+        label = parser.cells[index].casefold()
+        field_name = labels.get(label)
+        if not field_name:
+            continue
+        value = parser.cells[index + 1]
+        metrics[field_name] = (
+            value[:80]
+            if field_name == "earnings_date"
+            else _web_number(value)
+        )
+    if not metrics:
+        logging.warning("Finviz no devolvió métricas reconocibles para %s.", ticker)
+        return {}, "unavailable"
+    metrics["target_currency"] = "USD"
+    return metrics, "ok"
+
+
+def _verification_discrepancies(
+    yahoo_metrics: dict[str, Any],
+    secondary_metrics: dict[str, Any],
+) -> list[dict[str, Any]]:
+    comparisons = (
+        ("Forward P/E", "forward_pe"),
+        ("PEG", "peg"),
+        ("Target Price", "target_price"),
+    )
+    discrepancies = []
+    for label, key in comparisons:
+        yahoo_value = _finite_float(yahoo_metrics.get(key))
+        secondary_value = _finite_float(secondary_metrics.get(key))
+        if (
+            yahoo_value is None
+            or secondary_value is None
+            or yahoo_value == 0
+        ):
+            continue
+        if (
+            key == "target_price"
+            and yahoo_metrics.get("target_currency")
+            != secondary_metrics.get("target_currency")
+        ):
+            continue
+        difference_pct = abs(secondary_value - yahoo_value) / abs(yahoo_value) * 100
+        if difference_pct > WEB_VERIFICATION_DISCREPANCY_THRESHOLD_PCT:
+            discrepancies.append(
+                {
+                    "metric": label,
+                    "yahoo": yahoo_value,
+                    "secondary": secondary_value,
+                    "difference_pct": round(difference_pct, 1),
+                    "currency": (
+                        yahoo_metrics.get("target_currency")
+                        if key == "target_price"
+                        else None
+                    ),
+                }
+            )
+    yahoo_earnings = _parse_verification_earnings_date(
+        yahoo_metrics.get("earnings_date")
+    )
+    secondary_earnings = _parse_verification_earnings_date(
+        secondary_metrics.get("earnings_date"),
+        reference_year=(yahoo_earnings.year if yahoo_earnings else None),
+    )
+    if (
+        yahoo_earnings is not None
+        and secondary_earnings is not None
+        and yahoo_earnings != secondary_earnings
+    ):
+        discrepancies.append(
+            {
+                "metric": "Earnings Date",
+                "yahoo": str(yahoo_metrics.get("earnings_date")),
+                "secondary": str(secondary_metrics.get("earnings_date")),
+                "difference_days": abs(
+                    (secondary_earnings - yahoo_earnings).days
+                ),
+            }
+        )
+    return discrepancies
+
+
+def _parse_verification_earnings_date(
+    value: Any,
+    reference_year: int | None = None,
+) -> date | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    match = re.search(
+        r"\b([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?\b",
+        text,
+    )
+    if not match:
+        return None
+    year = int(match.group(3)) if match.group(3) else reference_year
+    if year is None:
+        return None
+    for date_format in ("%b %d %Y", "%B %d %Y"):
+        try:
+            return datetime.strptime(
+                f"{match.group(1)} {match.group(2)} {year}",
+                date_format,
+            ).date()
+        except ValueError:
+            continue
+    return None
+
+
+def collect_web_verification(
+    reports: list[StockReport],
+    portfolio: list[PortfolioPosition],
+    existing_news: list[FinancialNewsItem],
+    dip_candidates: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    reports_by_ticker = {
+        report.company.ticker.casefold(): report
+        for report in reports
+        if report.company.ticker
+    }
+    reports_by_name = {
+        report.company.name.casefold(): report
+        for report in reports
+    }
+    companies_by_ticker = {
+        company.ticker.casefold(): company
+        for company in COMPANIES
+        if company.ticker
+    }
+    targets: dict[str, dict[str, Any]] = {}
+    omitted_tickers: set[str] = set()
+
+    def add_target(
+        ticker: str,
+        name: str,
+        role: str,
+        report: StockReport | None,
+    ) -> None:
+        key = ticker.casefold()
+        if key not in targets and len(targets) >= WEB_VERIFICATION_MAX_COMPANIES:
+            omitted_tickers.add(ticker)
+            return
+        company = (
+            report.company
+            if report is not None
+            else companies_by_ticker.get(key)
+        )
+        if company is None:
+            company = Company(name=name, ticker=ticker)
+        if company.instrument_type in {"etf", "index_fund", "active_fund", "private"}:
+            return
+        target = targets.setdefault(
+            key,
+            {
+                "ticker": ticker,
+                "name": company.name or name,
+                "company": company,
+                "report": report,
+                "roles": [],
+            },
+        )
+        if role not in target["roles"]:
+            target["roles"].append(role)
+        if target["report"] is None and report is not None:
+            target["report"] = report
+
+    for position in portfolio:
+        if _is_ai_excluded_position(position.asset.ticker, position.asset.name):
+            continue
+        ticker_key = position.asset.ticker.casefold()
+        report = reports_by_ticker.get(ticker_key) or reports_by_name.get(
+            position.asset.name.casefold()
+        )
+        add_target(position.asset.ticker, position.asset.name, "portfolio", report)
+
+    candidate_items = [
+        item
+        for item in (dip_candidates or [])
+        if isinstance(item, dict) and isinstance(item.get("ticker"), str)
+    ]
+    available_candidate_slots = max(
+        0,
+        WEB_VERIFICATION_MAX_COMPANIES
+        - sum("portfolio" in target["roles"] for target in targets.values()),
+    )
+    for item in candidate_items[: min(5, available_candidate_slots)]:
+        ticker = item["ticker"]
+        report = reports_by_ticker.get(ticker.casefold())
+        if report is None:
+            continue
+        add_target(
+            ticker,
+            str(item.get("name") or report.company.name),
+            "buy_the_dip",
+            report,
+        )
+
+    existing_titles_by_ticker: dict[str, list[str]] = {}
+    for item in existing_news:
+        if isinstance(item.title, str) and item.title:
+            existing_titles_by_ticker.setdefault(
+                item.ticker.casefold(), []
+            ).append(item.title)
+    for report in reports:
+        ticker_key = (report.company.ticker or "").casefold()
+        if ticker_key:
+            existing_titles_by_ticker.setdefault(ticker_key, []).extend(
+                item.title for item in report.headlines if item.title
+            )
+
+    def verify_target(target: dict[str, Any]) -> dict[str, Any]:
+        company = target["company"]
+        report = target["report"]
+        sources = ["Bing News RSS"]
+        headlines, news_status = _fetch_bing_news_verification(
+            company,
+            existing_titles_by_ticker.get(target["ticker"].casefold(), []),
+        )
+        quote = report.quote if report is not None else Quote()
+        yahoo_metrics = {
+            "forward_pe": _finite_float(quote.forward_pe),
+            "peg": _finite_float(quote.peg_ratio),
+            "rsi14": _finite_float(quote.extra.get("rsi14")),
+            "target_price": _finite_float(quote.target_mean_native),
+            "target_currency": quote.target_currency,
+            "earnings_date": (
+                str(quote.extra.get("earnings_date"))
+                if quote.extra.get("earnings_date") is not None
+                else None
+            ),
+        }
+        primary_ticker = company.primary_ticker or company.ticker or ""
+        finviz_eligible = bool(
+            company.instrument_type == "equity"
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9.-]{0,14}", primary_ticker)
+            and "." not in primary_ticker
+        )
+        secondary_metrics: dict[str, Any] = {}
+        finviz_status = "not_applicable"
+        if finviz_eligible:
+            sources.append("Finviz")
+            secondary_metrics, finviz_status = _fetch_finviz_metrics(
+                primary_ticker
+            )
+        return {
+            "ticker": target["ticker"],
+            "name": target["name"],
+            "roles": target["roles"],
+            "sources_consulted": sources,
+            "source_status": {
+                "Bing News RSS": news_status,
+                "Finviz": finviz_status,
+            },
+            "additional_headlines": headlines,
+            "yahoo_metrics": yahoo_metrics,
+            "secondary_metrics": secondary_metrics,
+            "discrepancies": _verification_discrepancies(
+                yahoo_metrics,
+                secondary_metrics,
+            ),
+        }
+
+    if not targets:
+        return {
+            "method": "Bing News RSS y Finviz pública; sin Google Search Grounding.",
+            "status": "no_eligible_assets",
+            "companies": [],
+            "omitted_company_count": len(omitted_tickers),
+            "coverage_note": (
+                "Se alcanzó el límite de activos elegibles."
+                if omitted_tickers
+                else None
+            ),
+        }
+    verified: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(
+        max_workers=min(WEB_VERIFICATION_MAX_WORKERS, len(targets))
+    ) as executor:
+        futures = {
+            executor.submit(verify_target, target): key
+            for key, target in targets.items()
+        }
+        for future in as_completed(futures):
+            key = futures[future]
+            try:
+                verified[key] = future.result()
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
+                target = targets[key]
+                logging.warning(
+                    "Falló el contraste web de %s (%s): %s",
+                    target["name"],
+                    target["ticker"],
+                    type(error).__name__,
+                )
+                verified[key] = {
+                    "ticker": target["ticker"],
+                    "name": target["name"],
+                    "roles": target["roles"],
+                    "sources_consulted": [],
+                    "source_status": {"status": "error"},
+                    "additional_headlines": [],
+                    "yahoo_metrics": {},
+                    "secondary_metrics": {},
+                    "discrepancies": [],
+                }
+    companies = [
+        verified[key]
+        for key in targets
+        if key in verified
+    ]
+    successful_sources = any(
+        status in {"ok", "partial", "ok_no_results"}
+        for company in companies
+        for status in company["source_status"].values()
+    )
+    return {
+        "method": "Bing News RSS y Finviz pública; sin Google Search Grounding.",
+        "status": "collected" if successful_sources else "unavailable",
+        "companies": companies,
+        "omitted_company_count": len(omitted_tickers),
+        "coverage_note": (
+            "Se alcanzó el límite de activos elegibles."
+            if omitted_tickers
+            else None
+        ),
+    }
+
+
 def _fetch_macro_feed(
     source_name: str,
     url: str,
@@ -1927,6 +2483,15 @@ def fetch_quote(company: Company) -> Quote:
         if target_fx_rate is not None
         else None
     )
+    target_mean_native = _finite_float(
+        fundamental_info.get("targetMeanPrice"),
+        multiplier=(
+            company.primary_quote_multiplier
+            if primary_data is not None
+            and target_source_info is primary_data[0]
+            else 1.0
+        ),
+    )
     peg_ratio = fundamental_info.get("pegRatio")
     if peg_ratio is None:
         peg_ratio = fundamental_info.get("trailingPegRatio")
@@ -2117,6 +2682,8 @@ def fetch_quote(company: Company) -> Quote:
         fx_rate=fx_rate,
         intraday_series=ls_quote.intraday_series if ls_quote is not None else [],
         warning=quote_warning,
+        target_mean_native=target_mean_native,
+        target_currency=target_currency if target_mean_native is not None else None,
     )
 
 
@@ -4704,6 +5271,7 @@ FUENTES Y REGLAS
 1e. price_floor y deterministic_signals.price_floors son señales informativas, no órdenes: respeta purchase_allowed y market_data_current; con thesis_alert=true, no recomiendes comprar sin revisar resultados. Nunca afirmes que se ejecutó una compra.
 1f. Venta parcial: exige +100 % en 12M, +40 % sobre SMA200, ATH y además valoración extrema o peso >12 % con valor >150 €; propone vender 30 %-50 % hacia Core/ETF. Venta total: exige deterioro estructural comprobado y posición >=25 €. Las señales son informativas y las posiciones Core quedan protegidas ante venta por máximos.
 2. Revisa global_market_radar y NOTICIAS para contextualizar mercados mundiales y EE. UU.: bancos centrales, tipos, Fed, inflacion, fiscalidad/regulacion, resultados y guias empresariales, informes, riesgos geopoliticos, miedo/aversion al riesgo y sentimiento (incluido VIX si aparece en macro_indicators). Distingue hechos de inferencias. No completes con conocimiento no verificado si las fuentes no hablan de un tema.
+2a. Contrasta obligatoriamente las afirmaciones y cifras con web_verification, además de DATOS, NOTICIAS y global_market_radar. Señala catalizadores respaldados por varias fuentes y discrepancias numéricas entre fuentes; si falta contraste o una fuente falla, dilo. No inventes hechos, cifras, fechas ni fuentes que no aparezcan en los datos recibidos.
 3. En position_analysis incluye exactamente una entrada por ticker elegible de DATOS.portfolio. Indica ticker, nombre, accion (MANTENER, COMPRAR o VENDER) y motivo de su movimiento de hoy. Relaciona variacion, titulares, resultados, sector o macro solo cuando haya evidencia. Copia exactamente daily_change_pct de DATOS; si falta, dilo y no atribuyas causalidad sin fuente. Si no hay catalizador, indicalo expresamente.
 4. Riesgos solo de posiciones elegibles de cartera y limitaciones de datos que las afecten. No analices como posiciones ni menciones en recomendaciones EUNL.DE, XDWT.DE, MELI, MSCIW o XTDE; se excluyen deliberadamente.
 5. recommended_changes debe proponer una postura global y MANTENER/COMPRAR/VENDER para cada posicion, coherente con position_analysis y sell_candidates. No recomiendes operar por una caida diaria aislada; explica tesis e invalidacion. No lo presentes como orden.
@@ -4723,6 +5291,7 @@ METODO
 ESTILO
 - Hasta 90 palabras por posicion/candidata: tesis, catalizador y fecha, impacto, riesgo/invalidacion y confianza.
 - Cifras con unidad y fecha. MANTENER/COMPRAR/VENDER es evaluacion analitica, no instruccion.
+- En todos los campos de texto libre, menciona las empresas por su nombre legible y nunca por tickers tecnicos. Conserva los tickers exactos solo en los campos JSON "ticker" que exige el esquema.
 - top_buys solo usa tickers de DATOS.watchlist; sell_candidates y position_analysis solo DATOS.portfolio. En position_analysis, top_buys, external_ideas y sell_candidates utiliza explícitamente el diagnóstico PER+PEG y su veredicto cuando exista, aplicando preferencia por Forward PE, cautela ante beneficios TTM atípicos y comparación sectorial. No omitas posiciones elegibles.
 - action_signal es HOLD, WATCH, REBALANCE o RISK_ALERT; HOLD por defecto si no hay motivo accionable. telegram_summary resume en espanol en maximo 60 palabras.
 - Es informacion, no asesoramiento financiero personalizado ni una prediccion.
@@ -4730,6 +5299,7 @@ ESTILO
 <<NOTICIAS>>
 - Si no se recibieron noticias recientes del RSS, haz un análisis técnico básico con los datos disponibles, sin inventar catalizadores.
 - Usa global_market_radar (que contiene titulares en inglés y español) para completar el contexto macro.
+- web_verification contiene contraste determinista de Bing News RSS y, cuando está disponible, Finviz. Distingue datos secundarios de los datos Yahoo; informa discrepancias indicadas y no supongas que una consulta fallida confirma nada.
 - Devuelve SOLO JSON valido, sin Markdown, con estas claves:
 {
   "portfolio_assessment": "estado de cartera, maximo 120 palabras",
@@ -4808,6 +5378,42 @@ def _reduce_analysis_context(
             if headlines_removed:
                 break
         if not headlines_removed:
+            verification = reduced.get("web_verification")
+            verification_companies = (
+                verification.get("companies")
+                if isinstance(verification, dict)
+                else None
+            )
+            if isinstance(verification_companies, list) and verification_companies:
+                verification_headline_removed = False
+                for company in verification_companies:
+                    headlines = (
+                        company.get("additional_headlines")
+                        if isinstance(company, dict)
+                        else None
+                    )
+                    if isinstance(headlines, list) and headlines:
+                        headlines.pop()
+                        removed += 1
+                        verification_headline_removed = True
+                        break
+                if verification_headline_removed:
+                    continue
+                removable_index = next(
+                    (
+                        index
+                        for index in range(len(verification_companies) - 1, -1, -1)
+                        if isinstance(verification_companies[index], dict)
+                        and "portfolio"
+                        not in verification_companies[index].get("roles", [])
+                    ),
+                    len(verification_companies) - 1,
+                )
+                verification_companies.pop(removable_index)
+                removed += 1
+                if not verification_companies:
+                    reduced.pop("web_verification", None)
+                continue
             watchlist = reduced.get("watchlist")
             if isinstance(watchlist, list) and watchlist:
                 watchlist.pop()
@@ -4905,6 +5511,60 @@ def _apply_payload_profile(
             }
             for item in sorted_watchlist[:maximum_watchlist]
         ]
+
+    web_verification = profiled.get("web_verification")
+    if isinstance(web_verification, dict):
+        verification_companies = web_verification.get("companies")
+        if isinstance(verification_companies, list):
+            verification_limit = profile.get("web_verification_companies")
+            if not isinstance(verification_limit, int):
+                verification_limit = min(
+                    WEB_VERIFICATION_MAX_COMPANIES,
+                    max(4, maximum_watchlist if isinstance(maximum_watchlist, int) else 6),
+                )
+            verification_limit = max(
+                0,
+                min(verification_limit, WEB_VERIFICATION_MAX_COMPANIES),
+            )
+            compact_companies = []
+            for company in verification_companies[:verification_limit]:
+                if not isinstance(company, dict):
+                    continue
+                compact = {
+                    key: company[key]
+                    for key in (
+                        "ticker",
+                        "name",
+                        "roles",
+                        "sources_consulted",
+                        "source_status",
+                        "yahoo_metrics",
+                        "secondary_metrics",
+                        "discrepancies",
+                    )
+                    if key in company
+                }
+                headlines = company.get("additional_headlines")
+                if isinstance(headlines, list):
+                    compact["additional_headlines"] = [
+                        {
+                            key: str(item[key])[:limit]
+                            for key, limit in (
+                                ("title", 180),
+                                ("source", 80),
+                                ("published", 40),
+                                ("url", 300),
+                            )
+                            if key in item
+                        }
+                        for item in headlines[:2]
+                        if isinstance(item, dict)
+                    ]
+                discrepancies = compact.get("discrepancies")
+                if isinstance(discrepancies, list):
+                    compact["discrepancies"] = discrepancies[:3]
+                compact_companies.append(compact)
+            web_verification["companies"] = compact_companies
 
     for position in profiled.get("portfolio", []):
         if isinstance(position, dict):
@@ -5924,6 +6584,129 @@ def _write_gemini_failure_cache(
             )
 
 
+def _telegram_ticker_name_map() -> dict[str, str]:
+    names: dict[str, str] = {}
+    for company in COMPANIES:
+        for ticker in (company.ticker, company.primary_ticker):
+            if ticker:
+                names.setdefault(ticker, company.name)
+    for asset in PORTFOLIO:
+        if asset.ticker:
+            names.setdefault(asset.ticker, asset.name)
+    return names
+
+
+def _replace_tickers_with_names(text: str) -> str:
+    ticker_names = _telegram_ticker_name_map()
+    if not ticker_names:
+        return text
+    alternatives = "|".join(
+        re.escape(ticker)
+        for ticker in sorted(ticker_names, key=len, reverse=True)
+    )
+    ticker_pattern = re.compile(
+        rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+    def remove_parenthetical_tickers(match: re.Match[str]) -> str:
+        content = match.group(1)
+        if not ticker_pattern.search(content):
+            return match.group(0)
+        content = ticker_pattern.sub("", content)
+        content = re.sub(r"^\s*[,;|]\s*", "", content)
+        content = re.sub(r"\s*[,;|]\s*$", "", content).strip()
+        content = re.sub(r"[,;|]\s*[,;|]+", ", ", content).strip()
+        return f"({content})" if content else ""
+
+    text = re.sub(
+        r"\(([^()]*)\)",
+        remove_parenthetical_tickers,
+        text,
+    )
+    return ticker_pattern.sub(
+        lambda match: ticker_names.get(
+            next(
+                ticker
+                for ticker in ticker_names
+                if ticker.casefold() == match.group(0).casefold()
+            ),
+            match.group(0),
+        ),
+        text,
+    )
+
+
+def _telegram_clean_text(value: Any, *, limit: int = 1400) -> str:
+    text = _replace_tickers_with_names(str(value or ""))
+    text = re.sub(r"\[(?:DATO|HECHO|INFERENCIA)\]", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
+    return text
+
+
+def _telegram_bullets(value: Any, *, limit: int = 50000) -> list[str]:
+    text = _telegram_clean_text(value, limit=limit)
+    if not text:
+        return []
+    bullet_items: list[str] = []
+    for line in text.splitlines():
+        line = re.sub(r"^\s*(?:[-•]\s*)+", "", line).strip()
+        if not line:
+            continue
+        sentences = re.split(r"(?<=[.!?])\s+", line)
+        if len(sentences) == 1 and len(line.split()) > 22:
+            words = line.split()
+            sentences = [
+                " ".join(words[index : index + 18])
+                for index in range(0, len(words), 18)
+            ]
+        bullet_items.extend(part.strip() for part in sentences if part.strip())
+    return [
+        "• " + html.escape(item, quote=False)
+        for item in bullet_items
+    ]
+
+
+def _telegram_section(heading: str, contents: Sequence[str]) -> str:
+    meaningful = [content for content in contents if content]
+    if not meaningful:
+        return ""
+    return "\n\n".join(
+        [f"{heading}\n{meaningful[0]}", *meaningful[1:]]
+    )
+
+
+def _telegram_display_name(item: dict[str, Any]) -> str:
+    name = item.get("name")
+    if isinstance(name, str) and name.strip():
+        return name
+    ticker = item.get("ticker")
+    if isinstance(ticker, str):
+        names_by_ticker = {
+            key.casefold(): value
+            for key, value in _telegram_ticker_name_map().items()
+        }
+        return names_by_ticker.get(ticker.casefold(), "Empresa")
+    return "Empresa"
+
+
+def _telegram_company_card(
+    name: Any,
+    posture: str,
+    reason: Any,
+    emoji: str,
+) -> str:
+    clean_name = _telegram_clean_text(name, limit=180) or "Empresa"
+    title = f"{emoji} <b>{html.escape(clean_name, quote=False)}</b>"
+    if posture:
+        title += f" · <i>{html.escape(posture, quote=False)}</i>"
+    bullets = _telegram_bullets(reason, limit=1400)
+    return "\n".join([title, *bullets])
+
+
 def _format_telegram_analysis(analysis: PortfolioAnalysis) -> str:
     if not any(
         (
@@ -5940,98 +6723,276 @@ def _format_telegram_analysis(analysis: PortfolioAnalysis) -> str:
         )
     ):
         return ""
-    sections = [
-        ("CONTEXTO DEL MERCADO", analysis.market_context),
-        ("ESTADO DE LA CARTERA", analysis.portfolio_assessment),
-        ("DIVERSIFICACIÓN", analysis.diversification),
-    ]
-    lines = ["RADAR BURSÁTIL · ANÁLISIS IA"]
-    lines.extend(
-        f"\n{title}\n{content.strip()}"
-        for title, content in sections
-        if isinstance(content, str) and content.strip()
+
+    signal_display = {
+        "HOLD": ("🟢", "HOLD"),
+        "WATCH": ("👀", "WATCH"),
+        "REBALANCE": ("⚖️", "REBALANCE"),
+        "RISK_ALERT": ("🚨", "RISK_ALERT"),
+    }
+    signal_emoji, signal_label = signal_display.get(
+        analysis.action_signal,
+        signal_display["HOLD"],
     )
+    blocks = [
+        "📊 <b>RADAR BURSÁTIL · ANÁLISIS IA</b>",
+        f"{signal_emoji} <b>{signal_label}</b>",
+    ]
+    summary_bullets = _telegram_bullets(analysis.telegram_summary)
+    blocks.extend(
+        f"<blockquote>{bullet}</blockquote>"
+        for bullet in summary_bullets
+    )
+
+    sections = [
+        _telegram_section(
+            "🌍 <b>CONTEXTO DEL MERCADO</b>",
+            _telegram_bullets(analysis.market_context),
+        ),
+        _telegram_section(
+            "💼 <b>ESTADO DE LA CARTERA</b>",
+            _telegram_bullets(analysis.portfolio_assessment),
+        ),
+        _telegram_section(
+            "🧩 <b>DIVERSIFICACIÓN</b>",
+            _telegram_bullets(analysis.diversification),
+        ),
+    ]
     if analysis.position_analysis:
-        lines.append("\nANÁLISIS POR POSICIÓN")
-        lines.extend(
-            f"{item['ticker']} · {item['name']} · {item['action']}\n{item['reason']}"
-            for item in analysis.position_analysis
-        )
-    if analysis.recommended_changes:
-        lines.append(f"\nCAMBIOS POSIBLES\n{analysis.recommended_changes.strip()}")
-    if analysis.top_buys:
-        lines.append("\nCANDIDATAS DE LA LISTA")
-        lines.extend(
-            f"{item['ticker']} · {item['name']}\n{item['reason']}"
-            for item in analysis.top_buys
-        )
-    else:
-        lines.append("\nCANDIDATAS DE LA LISTA\nSin candidatas con evidencia suficiente.")
-    if analysis.external_ideas:
-        lines.append("\nIDEAS EXTERNAS")
-        lines.extend(
-            f"{item['category']} · {item['examples']}\n{item['reason']}"
-            for item in analysis.external_ideas
-        )
-    if analysis.sell_candidates:
-        lines.append("\nCANDIDATAS A VENTA")
-        lines.extend(
-            f"{item['ticker']} · {item['name']}\n{item['reason']}"
-            for item in analysis.sell_candidates
-        )
-    if analysis.risks:
-        lines.append("\nRIESGOS")
-        lines.extend(f"• {risk}" for risk in analysis.risks)
-    if analysis.telegram_summary:
-        lines.append(f"\nRESUMEN\n{analysis.telegram_summary.strip()}")
-    lines.append(f"\nSEÑAL: {analysis.action_signal}")
-    if analysis.provider_used or analysis.model_used:
-        lines.append(
-            "Proveedor/modelo: "
-            + " / ".join(
-                item for item in (analysis.provider_used, analysis.model_used) if item
+        action_emojis = {
+            "COMPRAR": "🟢",
+            "MANTENER": "🟡",
+            "VENDER": "🔴",
+        }
+
+        def position_card(item: dict[str, Any]) -> str:
+            action = item.get("action")
+            posture = action if isinstance(action, str) else "MANTENER"
+            return _telegram_company_card(
+                _telegram_display_name(item),
+                posture,
+                item.get("reason"),
+                action_emojis.get(posture, "🟡"),
+            )
+
+        sections.append(
+            _telegram_section(
+                "📌 <b>POSICIONES</b>",
+                [
+                    position_card(item)
+                    for item in analysis.position_analysis
+                    if isinstance(item, dict)
+                ],
             )
         )
-    return "\n".join(lines)
+    if analysis.recommended_changes:
+        sections.append(
+            _telegram_section(
+                "🧭 <b>CAMBIOS POSIBLES</b>",
+                _telegram_bullets(analysis.recommended_changes),
+            )
+        )
+    buy_cards = [
+        _telegram_company_card(
+            _telegram_display_name(item),
+            "CANDIDATA",
+            item.get("reason"),
+            "🟢",
+        )
+        for item in analysis.top_buys
+        if isinstance(item, dict)
+    ]
+    if not buy_cards:
+        buy_cards = ["Sin candidatas con evidencia suficiente."]
+    sections.append(_telegram_section("🎯 <b>CANDIDATAS DE COMPRA</b>", buy_cards))
+
+    if analysis.external_ideas:
+        external_cards = []
+        for item in analysis.external_ideas:
+            if not isinstance(item, dict):
+                continue
+            title = " · ".join(
+                part
+                for part in (
+                    _telegram_clean_text(item.get("category"), limit=180),
+                    _telegram_clean_text(item.get("examples"), limit=180),
+                )
+                if part
+            ) or "Idea externa"
+            external_cards.append(
+                _telegram_company_card(title, "IDEA", item.get("reason"), "🟢")
+            )
+        sections.append(_telegram_section("💡 <b>IDEAS EXTERNAS</b>", external_cards))
+
+    if analysis.sell_candidates:
+        sections.append(
+            _telegram_section(
+                "🔻 <b>CANDIDATAS A VENTA</b>",
+                [
+                    _telegram_company_card(
+                        _telegram_display_name(item),
+                        "REVISAR VENTA",
+                        item.get("reason"),
+                        "🔴",
+                    )
+                    for item in analysis.sell_candidates
+                    if isinstance(item, dict)
+                ],
+            )
+        )
+    if analysis.risks:
+        sections.append(
+            _telegram_section(
+                "⚠️ <b>RIESGOS</b>",
+                [
+                    bullet
+                    for risk in analysis.risks
+                    for bullet in _telegram_bullets(risk)
+                ],
+            )
+        )
+    blocks.extend(section for section in sections if section)
+    if analysis.provider_used or analysis.model_used:
+        metadata = " / ".join(
+            _telegram_clean_text(value, limit=100)
+            for value in (analysis.provider_used, analysis.model_used)
+            if value
+        )
+        if metadata:
+            blocks.append(f"ℹ️ <i>{html.escape(metadata, quote=False)}</i>")
+    return "\n\n".join(blocks)
+
+
+def _telegram_utf16_units(value: str) -> int:
+    return len(value.encode("utf-16-le")) // 2
+
+
+def _split_plain_telegram_block(block: str, max_units: int) -> list[str]:
+    chunks: list[str] = []
+    remaining = block
+    while _telegram_utf16_units(remaining) > max_units:
+        split_at = 0
+        last_whitespace = 0
+        size = 0
+        for index, character in enumerate(remaining):
+            size += _telegram_utf16_units(character)
+            if size > max_units:
+                break
+            split_at = index + 1
+            if character.isspace():
+                last_whitespace = split_at
+        if last_whitespace:
+            split_at = last_whitespace
+        if split_at == 0:
+            raise ValueError("No se pudo dividir un carácter del mensaje Telegram.")
+        chunks.append(remaining[:split_at].rstrip())
+        remaining = remaining[split_at:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def _telegram_html_is_balanced(text: str) -> bool:
+    class BalanceParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[str] = []
+            self.valid = True
+
+        def handle_starttag(
+            self,
+            tag: str,
+            attrs: list[tuple[str, str | None]],
+        ) -> None:
+            if tag in {"b", "i", "blockquote"}:
+                self.stack.append(tag)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag not in {"b", "i", "blockquote"}:
+                return
+            if not self.stack or self.stack.pop() != tag:
+                self.valid = False
+
+    parser = BalanceParser()
+    parser.feed(text)
+    parser.close()
+    return parser.valid and not parser.stack
 
 
 def _telegram_message_chunks(text: str, max_units: int = 3900) -> list[str]:
-    def units(value: str) -> int:
-        return len(value.encode("utf-16-le")) // 2
+    if max_units <= 0:
+        raise ValueError("max_units debe ser positivo.")
+    header_template = "<b>Análisis de cartera ({}/{})</b>\n\n"
+    header_reserve = _telegram_utf16_units(
+        header_template.format(999, 999)
+    )
+    body_limit = max_units - header_reserve
+    if body_limit <= 0:
+        raise ValueError("max_units no deja espacio para la cabecera Telegram.")
 
-    chunks: list[str] = []
+    blocks = [block for block in text.split("\n\n") if block.strip()]
+    expanded_blocks: list[str] = []
+    for block in blocks:
+        if _telegram_utf16_units(block) <= body_limit:
+            expanded_blocks.append(block)
+        elif "<" not in block and ">" not in block:
+            expanded_blocks.extend(_split_plain_telegram_block(block, body_limit))
+        else:
+            raise ValueError(
+                "Un bloque HTML supera el límite y no se dividirá para preservar "
+                "la integridad de la empresa y las etiquetas."
+            )
+
+    chunk_bodies: list[str] = []
     current = ""
-    for paragraph in text.splitlines():
-        candidate = f"{current}\n{paragraph}" if current else paragraph
-        if units(candidate) <= max_units:
+    for block in expanded_blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if _telegram_utf16_units(candidate) <= body_limit:
             current = candidate
             continue
         if current:
-            chunks.append(current)
-            current = ""
-        remaining = paragraph
-        while units(remaining) > max_units:
-            split_at = 0
-            last_whitespace = 0
-            size = 0
-            for index, character in enumerate(remaining):
-                character_size = units(character)
-                if size + character_size > max_units:
-                    break
-                size += character_size
-                split_at = index + 1
-                if character.isspace():
-                    last_whitespace = split_at
-            if last_whitespace:
-                split_at = last_whitespace
-            if split_at == 0:
-                raise ValueError("No se pudo dividir un carácter del mensaje Telegram.")
-            chunks.append(remaining[:split_at].rstrip())
-            remaining = remaining[split_at:].lstrip()
-        current = remaining
+            chunk_bodies.append(current)
+        current = block
     if current:
-        chunks.append(current)
-    return chunks or [""]
+        chunk_bodies.append(current)
+    if not chunk_bodies:
+        chunk_bodies = [""]
+    count = len(chunk_bodies)
+    chunks = [
+        header_template.format(index, count) + body
+        for index, body in enumerate(chunk_bodies, start=1)
+    ]
+    if any(
+        _telegram_utf16_units(chunk) > max_units
+        or not _telegram_html_is_balanced(chunk)
+        for chunk in chunks
+    ):
+        raise ValueError("Los fragmentos Telegram exceden el límite o no son HTML válido.")
+    return chunks
+
+
+def _telegram_parse_error(error: requests.RequestException) -> bool:
+    response = error.response
+    if response is None or response.status_code != 400:
+        return False
+    description = ""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            description = str(payload.get("description", ""))
+    except (ValueError, AttributeError):
+        description = str(getattr(response, "text", ""))
+    description = description.casefold()
+    return any(
+        marker in description
+        for marker in (
+            "can't parse entit",
+            "cannot parse entit",
+            "can't find end of the entity",
+            "unsupported start tag",
+            "can't find the end of the entity",
+        )
+    )
 
 
 def send_telegram_alert(
@@ -6052,39 +7013,79 @@ def send_telegram_alert(
     chunks = _telegram_message_chunks(report)
     sent_message_ids: list[int] = []
     for index, chunk in enumerate(chunks, start=1):
-        message = f"Análisis de cartera ({index}/{len(chunks)})\n{chunk}"
+        payload = {
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
         try:
             response = requests.post(
                 f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={"chat_id": chat_id, "text": message},
+                json=payload,
                 timeout=(10, 20),
             )
             response.raise_for_status()
+        except requests.RequestException as error:
+            if not _telegram_parse_error(error):
+                status = _http_status(error)
+                logging.warning(
+                    "No se pudo enviar la parte %d/%d del análisis a Telegram "
+                    "(%s%s).",
+                    index,
+                    len(chunks),
+                    type(error).__name__,
+                    f", HTTP {status}" if status is not None else "",
+                )
+                return []
+            plain_text = html.unescape(re.sub(r"</?[^>]+>", "", chunk))
+            try:
+                response = requests.post(
+                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "text": plain_text,
+                        "disable_web_page_preview": True,
+                    },
+                    timeout=(10, 20),
+                )
+                response.raise_for_status()
+            except requests.RequestException as fallback_error:
+                status = _http_status(fallback_error)
+                logging.warning(
+                    "Falló también el reintento en texto plano de la parte "
+                    "%d/%d del análisis a Telegram (%s%s).",
+                    index,
+                    len(chunks),
+                    type(fallback_error).__name__,
+                    f", HTTP {status}" if status is not None else "",
+                )
+                return []
+        try:
             response_body = response.json()
-            result = (
-                response_body.get("result")
-                if isinstance(response_body, dict)
-                else None
-            )
-            message_id = (
-                result.get("message_id") if isinstance(result, dict) else None
-            )
-            if (
-                isinstance(message_id, int)
-                and not isinstance(message_id, bool)
-                and message_id > 0
-            ):
-                sent_message_ids.append(message_id)
-        except (requests.RequestException, ValueError) as error:
-            status = _http_status(error)
+        except ValueError as error:
             logging.warning(
-                "No se pudo enviar la parte %d/%d del análisis a Telegram (%s%s).",
+                "No se pudo interpretar la respuesta de Telegram para la parte "
+                "%d/%d del análisis (%s).",
                 index,
                 len(chunks),
                 type(error).__name__,
-                f", HTTP {status}" if status is not None else "",
             )
             return []
+        result = (
+            response_body.get("result")
+            if isinstance(response_body, dict)
+            else None
+        )
+        message_id = (
+            result.get("message_id") if isinstance(result, dict) else None
+        )
+        if (
+            isinstance(message_id, int)
+            and not isinstance(message_id, bool)
+            and message_id > 0
+        ):
+            sent_message_ids.append(message_id)
 
     if sent_message_ids and previous_message_ids:
         for message_id in previous_message_ids:
@@ -6580,18 +7581,26 @@ def analyze_portfolio(
     ]
     global_market_radar = collect_market_radar(now_local)
     vix_data = fetch_vix_data()
+    raw_analysis_inputs = _analysis_inputs(
+        analysis_reports,
+        analysis_portfolio,
+        floor_statuses,
+    )
+    web_verification = collect_web_verification(
+        analysis_reports,
+        analysis_portfolio,
+        financial_news,
+        dip_candidates=raw_analysis_inputs.get("buy_the_dip_candidates"),
+    )
     base_inputs = enrich_inputs(
-        _analysis_inputs(
-            analysis_reports,
-            analysis_portfolio,
-            floor_statuses,
-        ),
+        raw_analysis_inputs,
         analysis_reports,
         analysis_portfolio,
         now_local,
         global_market_radar=global_market_radar,
         deterministic_signals=deterministic_signals,
     )
+    base_inputs["web_verification"] = web_verification
     base_inputs["macro_indicators"] = {"vix": vix_data}
     base_inputs["previous_analysis_memory"] = _previous_analysis_memory(cached_data)
     base_inputs["portfolio_events"] = portfolio_events

@@ -77,6 +77,7 @@ from daily_report import (
     _has_urgent_portfolio_trigger,
     _gemini_request_warning,
     _telegram_message_chunks,
+    _replace_tickers_with_names,
     _measure_hydrogen_prompt_tokens,
     analyze_portfolio,
     build_analysis_prompt,
@@ -117,6 +118,7 @@ from daily_report import (
     portfolio_rotation_signal,
     portfolio_sell_signals,
     _consume_fifo_lots,
+    collect_web_verification,
     collect_reports,
     render_dashboard,
     translate_headline,
@@ -151,6 +153,16 @@ class SentimentTests(unittest.TestCase):
         news_patcher = patch("daily_report.collect_financial_news", return_value=[])
         self.collect_news_mock = news_patcher.start()
         self.addCleanup(news_patcher.stop)
+        web_verification_patcher = patch(
+            "daily_report.collect_web_verification",
+            return_value={
+                "method": "test; sin Grounding",
+                "status": "collected",
+                "companies": [],
+            },
+        )
+        self.collect_web_verification_mock = web_verification_patcher.start()
+        self.addCleanup(web_verification_patcher.stop)
         radar_patcher = patch("daily_report.collect_market_radar", return_value=[])
         self.collect_radar_mock = radar_patcher.start()
         self.addCleanup(radar_patcher.stop)
@@ -3627,6 +3639,130 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(len(news), MAX_GEMINI_NEWS_ITEMS)
         self.assertEqual(fetch_mock.call_count, len(companies))
 
+    @patch("daily_report.feedparser.parse")
+    @patch("daily_report.requests.get")
+    def test_collect_web_verification_adds_bing_and_finviz_discrepancies(
+        self,
+        get_mock,
+        feed_parse_mock,
+    ):
+        company = Company("Example Corp", "EX.SG", "EX")
+        report = StockReport(
+            company=company,
+            quote=Quote(
+                forward_pe=10,
+                peg_ratio=1.0,
+                target_mean_native=100,
+                target_currency="USD",
+                extra={
+                    "rsi14": 45,
+                    "earnings_date": "2026-11-20",
+                },
+            ),
+        )
+        position = PortfolioPosition(
+            asset=PortfolioAsset(
+                name=company.name,
+                ticker=company.ticker or "",
+                shares=1,
+                investment_eur=100,
+                currency="EUR",
+            )
+        )
+        published = (2026, 11, 16, 10, 0, 0, 0, 0, 0)
+        feed_parse_mock.return_value = SimpleNamespace(
+            entries=[
+                SimpleNamespace(
+                    title="Fresh earnings outlook",
+                    link="https://news.example/fresh",
+                    source=SimpleNamespace(title="Example News"),
+                    published_parsed=published,
+                ),
+                SimpleNamespace(
+                    title="Existing Yahoo headline",
+                    link="https://news.example/duplicate",
+                    source=SimpleNamespace(title="Example News"),
+                    published_parsed=published,
+                ),
+            ],
+            bozo=False,
+        )
+        finviz_html = b"""
+            <table class="snapshot-table2">
+              <tr><td>Forward P/E</td><td>20.00</td>
+                  <td>PEG</td><td>1.20</td></tr>
+              <tr><td>RSI (14)</td><td>55.00</td>
+                  <td>Target Price</td><td>120.00</td></tr>
+              <tr><td>Earnings</td><td>Nov 21 AMC</td></tr>
+            </table>
+        """
+
+        def response_for(url, **_kwargs):
+            content = finviz_html if "finviz.com" in url else b"<rss/>"
+            return SimpleNamespace(
+                content=content,
+                raise_for_status=lambda: None,
+            )
+
+        get_mock.side_effect = response_for
+        existing_news = [
+            FinancialNewsItem(
+                ticker=company.ticker or "",
+                company=company.name,
+                title="Existing Yahoo headline",
+                summary="",
+                url="https://news.example/yahoo",
+                published=datetime(2026, 11, 16, 10, tzinfo=timezone.utc),
+            )
+        ]
+
+        verification = collect_web_verification(
+            [report],
+            [position],
+            existing_news,
+        )
+
+        self.assertEqual(verification["status"], "collected")
+        self.assertIn("sin Google Search Grounding", verification["method"])
+        asset_verification = verification["companies"][0]
+        self.assertEqual(
+            [item["title"] for item in asset_verification["additional_headlines"]],
+            ["Fresh earnings outlook"],
+        )
+        self.assertEqual(asset_verification["secondary_metrics"]["rsi14"], 55)
+        self.assertEqual(
+            {item["metric"] for item in asset_verification["discrepancies"]},
+            {"Forward P/E", "PEG", "Target Price", "Earnings Date"},
+        )
+        self.assertEqual(
+            asset_verification["source_status"]["Finviz"],
+            "ok",
+        )
+
+    @patch("daily_report.requests.get", side_effect=requests.Timeout("offline"))
+    def test_collect_web_verification_degrades_on_network_failure(self, get_mock):
+        company = Company("Example Corp", "EX.SG", "EX")
+        report = StockReport(company=company)
+        position = PortfolioPosition(
+            asset=PortfolioAsset(
+                name=company.name,
+                ticker=company.ticker or "",
+                shares=1,
+                investment_eur=100,
+                currency="EUR",
+            )
+        )
+
+        with self.assertLogs(level="WARNING"):
+            verification = collect_web_verification(
+                [report],
+                [position],
+                [],
+            )
+
+        self.assertEqual(verification["status"], "unavailable")
+        self.assertEqual(get_mock.call_count, 2)
+
     @patch(
         "daily_report._fetch_macro_feed",
         side_effect=[requests.Timeout("feed timeout"), []],
@@ -6427,6 +6563,20 @@ class SentimentTests(unittest.TestCase):
         inputs = {
             "portfolio": [{"ticker": "KEEP", "headlines": []}],
             "watchlist": [],
+            "web_verification": {
+                "status": "collected",
+                "companies": [
+                    {
+                        "ticker": "KEEP",
+                        "name": "Holding",
+                        "roles": ["portfolio"],
+                        "additional_headlines": [
+                            {"title": "Headline " + "z" * 10000}
+                        ],
+                        "yahoo_metrics": {"forward_pe": 12},
+                    }
+                ],
+            },
             "global_market_radar": [
                 {"title": "Reciente " + "x" * 10000},
                 {"title": "Antiguo " + "y" * 10000},
@@ -6435,18 +6585,39 @@ class SentimentTests(unittest.TestCase):
                 "portfolio_assessment": "La tesis anterior.",
             },
         }
-        baseline = len(build_analysis_prompt({"portfolio": []}, now))
+        expected_reduced = {
+            **inputs,
+            "global_market_radar": [],
+            "web_verification": {
+                **inputs["web_verification"],
+                "companies": [
+                    {
+                        **inputs["web_verification"]["companies"][0],
+                        "additional_headlines": [],
+                    }
+                ],
+            },
+        }
+        max_chars = len(build_analysis_prompt(expected_reduced, now))
 
         reduced, news_text = _reduce_analysis_context(
             inputs,
             "Noticia " * 1000,
             now,
-            baseline + 200,
+            max_chars,
         )
         prompt = build_analysis_prompt(reduced, now, news_text=news_text)
 
-        self.assertLessEqual(len(prompt), baseline + 200)
+        self.assertLessEqual(len(prompt), max_chars)
         self.assertEqual(reduced["portfolio"][0]["ticker"], "KEEP")
+        self.assertEqual(
+            reduced["web_verification"]["companies"][0]["additional_headlines"],
+            [],
+        )
+        self.assertEqual(
+            reduced["web_verification"]["companies"][0]["yahoo_metrics"],
+            {"forward_pe": 12},
+        )
         self.assertEqual(
             reduced["previous_analysis_memory"],
             inputs["previous_analysis_memory"],
@@ -6461,6 +6632,31 @@ class SentimentTests(unittest.TestCase):
     def test_reduced_payload_profile_applies_news_watchlist_and_summary_limits(self):
         inputs = {
             "portfolio": [],
+            "web_verification": {
+                "status": "collected",
+                "companies": [
+                    {
+                        "ticker": "AAA",
+                        "name": "Company A",
+                        "roles": ["portfolio"],
+                        "additional_headlines": [
+                            {
+                                "title": f"Headline {index} " + "x" * 250,
+                                "source": "Source",
+                                "published": "2026-11-16T10:00:00+01:00",
+                                "url": "https://news.example/a",
+                            }
+                            for index in range(3)
+                        ],
+                    },
+                    {
+                        "ticker": "BBB",
+                        "name": "Company B",
+                        "roles": ["buy_the_dip"],
+                        "additional_headlines": [],
+                    },
+                ],
+            },
             "watchlist": [
                 {
                     "ticker": "LOW",
@@ -6512,9 +6708,27 @@ class SentimentTests(unittest.TestCase):
                 "macro_headlines": 1,
                 "watchlist_items": 1,
                 "summary_chars": 4,
+                "web_verification_companies": 1,
             },
         )
 
+        self.assertEqual(len(reduced["web_verification"]["companies"]), 1)
+        self.assertEqual(
+            len(
+                reduced["web_verification"]["companies"][0][
+                    "additional_headlines"
+                ]
+            ),
+            2,
+        )
+        self.assertLessEqual(
+            len(
+                reduced["web_verification"]["companies"][0][
+                    "additional_headlines"
+                ][0]["title"]
+            ),
+            180,
+        )
         self.assertEqual(len(reduced["global_market_radar"]), 1)
         self.assertEqual(reduced["global_market_radar"][0]["summary"], "xxxx")
         self.assertEqual([item["ticker"] for item in reduced["watchlist"]], ["HIGH"])
@@ -6544,7 +6758,44 @@ class SentimentTests(unittest.TestCase):
         post_mock.return_value.raise_for_status.return_value = None
         analysis = PortfolioAnalysis(
             action_signal="RISK_ALERT",
-            telegram_summary="Revisar el soporte de la cartera.",
+            telegram_summary="Revisar el soporte & riesgo <ahora>.",
+            market_context="Mercado con datos mixtos.",
+            portfolio_assessment="Revisar la concentración.",
+            diversification="Exposición sectorial concentrada.",
+            recommended_changes="Mantener la disciplina.",
+            position_analysis=[
+                {
+                    "ticker": "Y5C.SG",
+                    "name": "GE Vernova (Y5C.SG)",
+                    "action": "MANTENER",
+                    "reason": (
+                        "La señal Y5C.SG requiere revisión. Comparar Alphabet "
+                        "(ABEA.SG) y 0V6.SG."
+                    ),
+                }
+            ],
+            top_buys=[
+                {
+                    "ticker": "0V6.SG",
+                    "name": "Vistra",
+                    "reason": "La candidata requiere seguimiento.",
+                }
+            ],
+            external_ideas=[
+                {
+                    "category": "Tecnología",
+                    "examples": "NVIDIA (NVD.SG, -37,2%)",
+                    "reason": "Revisar valoración.",
+                }
+            ],
+            sell_candidates=[
+                {
+                    "ticker": "ABEA.SG",
+                    "name": "Alphabet (ABEA.SG)",
+                    "reason": "Revisar riesgos.",
+                }
+            ],
+            risks=["Riesgo de concentración."],
         )
 
         send_telegram_alert(analysis, triggered_by_anomaly=False)
@@ -6552,9 +6803,25 @@ class SentimentTests(unittest.TestCase):
         post_mock.assert_called_once()
         endpoint = post_mock.call_args.args[0]
         self.assertIn("/bottest-bot-token/sendMessage", endpoint)
-        report_text = post_mock.call_args.kwargs["json"]["text"]
-        self.assertIn("RESUMEN\nRevisar el soporte de la cartera.", report_text)
-        self.assertIn("SEÑAL: RISK_ALERT", report_text)
+        payload = post_mock.call_args.kwargs["json"]
+        report_text = payload["text"]
+        self.assertEqual(payload["parse_mode"], "HTML")
+        self.assertTrue(payload["disable_web_page_preview"])
+        self.assertIn("<b>RADAR BURSÁTIL · ANÁLISIS IA</b>", report_text)
+        self.assertIn("<blockquote>", report_text)
+        self.assertIn("&amp;", report_text)
+        self.assertIn("&lt;ahora&gt;", report_text)
+        self.assertIn("<b>GE Vernova</b>", report_text)
+        self.assertIn("<b>Vistra</b>", report_text)
+        self.assertIn("· <i>CANDIDATA</i>", report_text)
+        self.assertIn("📌 <b>POSICIONES</b>", report_text)
+        self.assertIn("💡 <b>IDEAS EXTERNAS</b>", report_text)
+        self.assertNotIn("Y5C.SG", report_text)
+        self.assertNotIn("ABEA.SG", report_text)
+        self.assertNotIn("0V6.SG", report_text)
+        self.assertNotIn("NVD.SG", report_text)
+        self.assertIn("Alphabet", report_text)
+        self.assertIn("NVIDIA (-37,2%)", report_text)
         post_mock.reset_mock()
         send_telegram_alert(PortfolioAnalysis(), triggered_by_anomaly=False)
         post_mock.assert_not_called()
@@ -6574,15 +6841,76 @@ class SentimentTests(unittest.TestCase):
                 for message in sent_messages
             )
         )
-        self.assertEqual(
-            _telegram_message_chunks("😀" * 5000, max_units=3900)[0],
-            "😀" * 1950,
+        emoji_chunks = _telegram_message_chunks("😀" * 5000, max_units=3900)
+        self.assertEqual(sum(chunk.count("😀") for chunk in emoji_chunks), 5000)
+        self.assertTrue(
+            all(
+                len(chunk.encode("utf-16-le")) // 2 <= 3900
+                for chunk in emoji_chunks
+            )
         )
         post_mock.reset_mock()
         post_mock.side_effect = requests.ConnectionError("offline")
         with self.assertLogs(level="WARNING"):
             send_telegram_alert(analysis, triggered_by_anomaly=False)
         self.assertEqual(post_mock.call_count, 1)
+
+    def test_telegram_chunks_keep_html_blocks_and_company_cards_together(self):
+        text = (
+            "<b>POSICIONES</b>\n\n"
+            "<b>Empresa Uno</b>\n• Motivo breve.\n\n"
+            "<b>Empresa Dos</b>\n• Otro motivo breve."
+        )
+
+        chunks = _telegram_message_chunks(text, max_units=115)
+
+        self.assertEqual(len(chunks), 2)
+        self.assertTrue(
+            all(chunk.count("<b>") == chunk.count("</b>") for chunk in chunks)
+        )
+        self.assertTrue(
+            all(chunk.count("<i>") == chunk.count("</i>") for chunk in chunks)
+        )
+        self.assertTrue(any("Empresa Uno" in chunk for chunk in chunks))
+        self.assertTrue(any("Empresa Dos" in chunk for chunk in chunks))
+
+    @patch("daily_report.requests.post")
+    @patch.dict(
+        "os.environ",
+        {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "12345"},
+        clear=True,
+    )
+    def test_telegram_html_parse_error_retries_once_as_plain_text(self, post_mock):
+        def raise_parse_error():
+            response = requests.Response()
+            response.status_code = 400
+            response._content = (
+                b"{\"description\":\"Bad Request: can't parse entities\"}"
+            )
+            raise requests.HTTPError(response=response)
+
+        post_mock.side_effect = [
+            SimpleNamespace(raise_for_status=raise_parse_error),
+            SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {"ok": True, "result": {"message_id": 401}},
+            ),
+        ]
+        analysis = PortfolioAnalysis(telegram_summary="A & B < C > D")
+
+        message_ids = send_telegram_alert(
+            analysis,
+            triggered_by_anomaly=False,
+        )
+
+        self.assertEqual(message_ids, [401])
+        self.assertEqual(post_mock.call_count, 2)
+        html_payload = post_mock.call_args_list[0].kwargs["json"]
+        plain_payload = post_mock.call_args_list[1].kwargs["json"]
+        self.assertEqual(html_payload["parse_mode"], "HTML")
+        self.assertNotIn("parse_mode", plain_payload)
+        self.assertNotIn("<b>", plain_payload["text"])
+        self.assertIn("A & B < C > D", plain_payload["text"])
 
     @patch("daily_report.requests.post")
     @patch.dict(
