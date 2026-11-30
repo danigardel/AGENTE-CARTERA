@@ -6597,7 +6597,11 @@ def _telegram_ticker_name_map() -> dict[str, str]:
 
 
 def _replace_tickers_with_names(text: str) -> str:
-    ticker_names = _telegram_ticker_name_map()
+    ticker_names = {
+        ticker: name
+        for ticker, name in _telegram_ticker_name_map().items()
+        if ticker == ticker.upper()
+    }
     if not ticker_names:
         return text
     alternatives = "|".join(
@@ -6605,8 +6609,7 @@ def _replace_tickers_with_names(text: str) -> str:
         for ticker in sorted(ticker_names, key=len, reverse=True)
     )
     ticker_pattern = re.compile(
-        rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])",
-        re.IGNORECASE,
+        rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])"
     )
 
     def remove_parenthetical_tickers(match: re.Match[str]) -> str:
@@ -6624,17 +6627,19 @@ def _replace_tickers_with_names(text: str) -> str:
         remove_parenthetical_tickers,
         text,
     )
-    return ticker_pattern.sub(
+    text = ticker_pattern.sub(
         lambda match: ticker_names.get(
             next(
                 ticker
                 for ticker in ticker_names
-                if ticker.casefold() == match.group(0).casefold()
+                if ticker == match.group(0)
             ),
             match.group(0),
         ),
         text,
     )
+    text = re.sub(r"[ \t]+([,.;:])", r"\1", text)
+    return re.sub(r"[ \t]{2,}", " ", text)
 
 
 def _telegram_clean_text(value: Any, *, limit: int = 1400) -> str:
@@ -6670,13 +6675,16 @@ def _telegram_bullets(value: Any, *, limit: int = 50000) -> list[str]:
     ]
 
 
-def _telegram_section(heading: str, contents: Sequence[str]) -> str:
+def _telegram_section(
+    heading: str,
+    contents: Sequence[str],
+    *,
+    separator: str = "\n\n",
+) -> str:
     meaningful = [content for content in contents if content]
     if not meaningful:
         return ""
-    return "\n\n".join(
-        [f"{heading}\n{meaningful[0]}", *meaningful[1:]]
-    )
+    return f"{heading}\n{separator.join(meaningful)}"
 
 
 def _telegram_display_name(item: dict[str, Any]) -> str:
@@ -6738,24 +6746,25 @@ def _format_telegram_analysis(analysis: PortfolioAnalysis) -> str:
         "📊 <b>RADAR BURSÁTIL · ANÁLISIS IA</b>",
         f"{signal_emoji} <b>{signal_label}</b>",
     ]
-    summary_bullets = _telegram_bullets(analysis.telegram_summary)
-    blocks.extend(
-        f"<blockquote>{bullet}</blockquote>"
-        for bullet in summary_bullets
-    )
+    summary = _telegram_clean_text(analysis.telegram_summary, limit=50000)
+    if summary:
+        blocks.append(f"<blockquote>{html.escape(summary, quote=False)}</blockquote>")
 
     sections = [
         _telegram_section(
             "🌍 <b>CONTEXTO DEL MERCADO</b>",
             _telegram_bullets(analysis.market_context),
+            separator="\n",
         ),
         _telegram_section(
             "💼 <b>ESTADO DE LA CARTERA</b>",
             _telegram_bullets(analysis.portfolio_assessment),
+            separator="\n",
         ),
         _telegram_section(
             "🧩 <b>DIVERSIFICACIÓN</b>",
             _telegram_bullets(analysis.diversification),
+            separator="\n",
         ),
     ]
     if analysis.position_analysis:
@@ -6790,6 +6799,7 @@ def _format_telegram_analysis(analysis: PortfolioAnalysis) -> str:
             _telegram_section(
                 "🧭 <b>CAMBIOS POSIBLES</b>",
                 _telegram_bullets(analysis.recommended_changes),
+                separator="\n",
             )
         )
     buy_cards = [
@@ -6849,6 +6859,7 @@ def _format_telegram_analysis(analysis: PortfolioAnalysis) -> str:
                     for risk in analysis.risks
                     for bullet in _telegram_bullets(risk)
                 ],
+                separator="\n",
             )
         )
     blocks.extend(section for section in sections if section)
@@ -6892,56 +6903,121 @@ def _split_plain_telegram_block(block: str, max_units: int) -> list[str]:
     return chunks
 
 
-def _telegram_html_is_balanced(text: str) -> bool:
-    class BalanceParser(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__()
-            self.stack: list[str] = []
-            self.valid = True
-
-        def handle_starttag(
-            self,
-            tag: str,
-            attrs: list[tuple[str, str | None]],
-        ) -> None:
-            if tag in {"b", "i", "blockquote"}:
-                self.stack.append(tag)
-
-        def handle_endtag(self, tag: str) -> None:
-            if tag not in {"b", "i", "blockquote"}:
-                return
-            if not self.stack or self.stack.pop() != tag:
-                self.valid = False
-
-    parser = BalanceParser()
-    parser.feed(text)
-    parser.close()
-    return parser.valid and not parser.stack
-
-
 def _telegram_message_chunks(text: str, max_units: int = 3900) -> list[str]:
+    def units(value: str) -> int:
+        return len(value.encode("utf-16-le")) // 2
+
+    chunks: list[str] = []
+    current = ""
+    for paragraph in text.splitlines():
+        candidate = f"{current}\n{paragraph}" if current else paragraph
+        if units(candidate) <= max_units:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        remaining = paragraph
+        while units(remaining) > max_units:
+            split_at = 0
+            last_whitespace = 0
+            size = 0
+            for index, character in enumerate(remaining):
+                character_size = units(character)
+                if size + character_size > max_units:
+                    break
+                size += character_size
+                split_at = index + 1
+                if character.isspace():
+                    last_whitespace = split_at
+            if last_whitespace:
+                split_at = last_whitespace
+            if split_at == 0:
+                raise ValueError("No se pudo dividir un carácter del mensaje Telegram.")
+            chunks.append(remaining[:split_at].rstrip())
+            remaining = remaining[split_at:].lstrip()
+        current = remaining
+    if current:
+        chunks.append(current)
+    return chunks or [""]
+
+
+def _telegram_html_chunks(text: str, max_units: int = 3900) -> list[str]:
     if max_units <= 0:
         raise ValueError("max_units debe ser positivo.")
     header_template = "<b>Análisis de cartera ({}/{})</b>\n\n"
-    header_reserve = _telegram_utf16_units(
-        header_template.format(999, 999)
-    )
+    header_reserve = _telegram_utf16_units(header_template.format(999, 999))
     body_limit = max_units - header_reserve
     if body_limit <= 0:
         raise ValueError("max_units no deja espacio para la cabecera Telegram.")
+
+    def pack_lines(lines: Sequence[str], limit: int) -> list[str]:
+        packed: list[str] = []
+        current = ""
+        for line in lines:
+            candidate = f"{current}\n{line}" if current else line
+            if _telegram_utf16_units(candidate) <= limit:
+                current = candidate
+                continue
+            if current:
+                packed.append(current)
+            if _telegram_utf16_units(line) > limit:
+                if "<" in line or ">" in line:
+                    raise ValueError(
+                        "Una línea HTML individual supera el límite Telegram."
+                    )
+                packed.extend(_split_plain_telegram_block(line, limit))
+                current = ""
+            else:
+                current = line
+        if current:
+            packed.append(current)
+        return packed
+
+    def split_oversized_block(block: str) -> list[str]:
+        if "<i>" in block:
+            raise ValueError(
+                "Una ficha de empresa supera el límite Telegram y no se dividirá."
+            )
+        if block.startswith("<blockquote>") and block.endswith("</blockquote>"):
+            contents = block[len("<blockquote>") : -len("</blockquote>")]
+            if "\n" in contents:
+                lines = contents.splitlines()
+                limit = body_limit - _telegram_utf16_units("<blockquote></blockquote>")
+                return [
+                    f"<blockquote>{part}</blockquote>"
+                    for part in pack_lines(lines, limit)
+                ]
+            quote_content = contents
+            prefix_units = _telegram_utf16_units("<blockquote>")
+            suffix_units = _telegram_utf16_units("</blockquote>")
+            content_limit = body_limit - prefix_units - suffix_units
+            return [
+                f"<blockquote>{part}</blockquote>"
+                for part in _split_plain_telegram_block(quote_content, content_limit)
+            ]
+
+        lines = block.splitlines()
+        if not lines:
+            return []
+        if (
+            len(lines) > 1
+            and "<b>" in lines[0]
+            and "</b>" in lines[0]
+            and "<i>" not in lines[0]
+        ):
+            first_block = f"{lines[0]}\n{lines[1]}"
+            if _telegram_utf16_units(first_block) <= body_limit:
+                lines = [first_block, *lines[2:]]
+        return pack_lines(lines, body_limit)
 
     blocks = [block for block in text.split("\n\n") if block.strip()]
     expanded_blocks: list[str] = []
     for block in blocks:
         if _telegram_utf16_units(block) <= body_limit:
             expanded_blocks.append(block)
-        elif "<" not in block and ">" not in block:
-            expanded_blocks.extend(_split_plain_telegram_block(block, body_limit))
         else:
-            raise ValueError(
-                "Un bloque HTML supera el límite y no se dividirá para preservar "
-                "la integridad de la empresa y las etiquetas."
-            )
+            expanded_blocks.extend(split_oversized_block(block))
 
     chunk_bodies: list[str] = []
     current = ""
@@ -6969,6 +7045,33 @@ def _telegram_message_chunks(text: str, max_units: int = 3900) -> list[str]:
     ):
         raise ValueError("Los fragmentos Telegram exceden el límite o no son HTML válido.")
     return chunks
+
+
+def _telegram_html_is_balanced(text: str) -> bool:
+    class BalanceParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stack: list[str] = []
+            self.valid = True
+
+        def handle_starttag(
+            self,
+            tag: str,
+            attrs: list[tuple[str, str | None]],
+        ) -> None:
+            if tag in {"b", "i", "blockquote"}:
+                self.stack.append(tag)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag not in {"b", "i", "blockquote"}:
+                return
+            if not self.stack or self.stack.pop() != tag:
+                self.valid = False
+
+    parser = BalanceParser()
+    parser.feed(text)
+    parser.close()
+    return parser.valid and not parser.stack
 
 
 def _telegram_parse_error(error: requests.RequestException) -> bool:
@@ -7010,7 +7113,7 @@ def send_telegram_alert(
             "No se envió el análisis a Telegram: la respuesta está vacía."
         )
         return []
-    chunks = _telegram_message_chunks(report)
+    chunks = _telegram_html_chunks(report)
     sent_message_ids: list[int] = []
     for index, chunk in enumerate(chunks, start=1):
         payload = {
@@ -7586,11 +7689,19 @@ def analyze_portfolio(
         analysis_portfolio,
         floor_statuses,
     )
+    dip_candidates = deterministic_signals.get("dip_candidates")
+    if not isinstance(dip_candidates, list):
+        dip_candidates = buy_the_dip_candidates(
+            analysis_reports,
+            analysis_portfolio,
+            now_local,
+            floor_statuses=floor_statuses,
+        )
     web_verification = collect_web_verification(
         analysis_reports,
         analysis_portfolio,
         financial_news,
-        dip_candidates=raw_analysis_inputs.get("buy_the_dip_candidates"),
+        dip_candidates=dip_candidates,
     )
     base_inputs = enrich_inputs(
         raw_analysis_inputs,

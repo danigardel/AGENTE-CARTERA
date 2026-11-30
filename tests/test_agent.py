@@ -222,6 +222,37 @@ class AutonomousAgentTests(unittest.TestCase):
     @patch("agent.requests.post")
     @patch.dict(
         "os.environ",
+        {"TELEGRAM_BOT_TOKEN": "test-token", "TELEGRAM_CHAT_ID": "123"},
+        clear=True,
+    )
+    def test_price_alerts_remain_plain_text_without_analysis_html_header(
+        self,
+        post_mock,
+    ):
+        post_mock.return_value.raise_for_status.return_value = None
+
+        self.assertTrue(
+            send_price_alerts(
+                [
+                    {
+                        "ticker": "AAA",
+                        "name": "Alpha",
+                        "daily_change_pct": -3.0,
+                        "current_price_eur": 12.34,
+                        "category": "portfolio_drop",
+                    }
+                ]
+            )
+        )
+
+        text = post_mock.call_args.kwargs["json"]["text"]
+        self.assertNotIn("<b>", text)
+        self.assertNotIn("</b>", text)
+        self.assertNotIn("Análisis de cartera", text)
+
+    @patch("agent.requests.post")
+    @patch.dict(
+        "os.environ",
         {
             "TELEGRAM_BOT_TOKEN": "analysis-token",
             "TELEGRAM_CHAT_ID": "analysis-chat",

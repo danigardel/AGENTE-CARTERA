@@ -77,6 +77,8 @@ from daily_report import (
     _has_urgent_portfolio_trigger,
     _gemini_request_warning,
     _telegram_message_chunks,
+    _telegram_html_chunks,
+    _telegram_html_is_balanced,
     _replace_tickers_with_names,
     _measure_hydrogen_prompt_tokens,
     analyze_portfolio,
@@ -4466,13 +4468,24 @@ class SentimentTests(unittest.TestCase):
         ]
 
         with tempfile.TemporaryDirectory() as temp_dir:
+            dip_candidates = [
+                {"ticker": "EX", "name": "Example Inc.", "score": 4}
+            ]
             analysis = analyze_portfolio(
                 reports,
                 portfolio,
                 api_key="secret-test-key",
                 cache_path=Path(temp_dir) / "gemini_cache.json",
+                deterministic_signals={
+                    "dip_candidates": dip_candidates,
+                    "price_floors": {},
+                },
             )
 
+        self.assertEqual(
+            self.collect_web_verification_mock.call_args.kwargs["dip_candidates"],
+            dip_candidates,
+        )
         self.assertEqual(analysis.portfolio_assessment, "Posición pequeña y positiva.")
         self.assertEqual([item["ticker"] for item in analysis.top_buys], ["EX"])
         self.assertEqual(analysis.sell_candidates, [])
@@ -6816,6 +6829,8 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("· <i>CANDIDATA</i>", report_text)
         self.assertIn("📌 <b>POSICIONES</b>", report_text)
         self.assertIn("💡 <b>IDEAS EXTERNAS</b>", report_text)
+        self.assertEqual(report_text.count("<blockquote>"), 1)
+        self.assertEqual(report_text.count("</blockquote>"), 1)
         self.assertNotIn("Y5C.SG", report_text)
         self.assertNotIn("ABEA.SG", report_text)
         self.assertNotIn("0V6.SG", report_text)
@@ -6845,6 +6860,13 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(sum(chunk.count("😀") for chunk in emoji_chunks), 5000)
         self.assertTrue(
             all(
+                "<b>Análisis de cartera" not in chunk
+                and "<b>" not in chunk
+                for chunk in emoji_chunks
+            )
+        )
+        self.assertTrue(
+            all(
                 len(chunk.encode("utf-16-le")) // 2 <= 3900
                 for chunk in emoji_chunks
             )
@@ -6855,14 +6877,58 @@ class SentimentTests(unittest.TestCase):
             send_telegram_alert(analysis, triggered_by_anomaly=False)
         self.assertEqual(post_mock.call_count, 1)
 
-    def test_telegram_chunks_keep_html_blocks_and_company_cards_together(self):
+    def test_plain_telegram_chunks_have_no_html_or_analysis_header(self):
+        chunks = _telegram_message_chunks("línea uno\nlínea dos")
+
+        self.assertEqual(chunks, ["línea uno\nlínea dos"])
+        self.assertNotIn("<b>", "\n".join(chunks))
+        self.assertNotIn("Análisis de cartera", "\n".join(chunks))
+
+    def test_ticker_replacement_is_case_sensitive_and_cleans_punctuation(self):
+        text = _replace_tickers_with_names(
+            "to be, BE, Y5C.SG, Alphabet (ABEA.SG),"
+        )
+
+        self.assertEqual(
+            text,
+            "to be, Bloom Energy, GE Vernova, Alphabet,",
+        )
+        self.assertNotIn("  ", text)
+        self.assertNotIn(" ,", text)
+
+    def test_analysis_telegram_sections_use_compact_bullets_and_one_summary_quote(self):
+        formatted = _format_telegram_analysis(
+            PortfolioAnalysis(
+                telegram_summary="Resumen uno. Resumen dos.",
+                market_context="Contexto uno. Contexto dos.",
+                portfolio_assessment="Cartera uno. Cartera dos.",
+            )
+        )
+
+        self.assertIn(
+            "<blockquote>Resumen uno. Resumen dos.</blockquote>",
+            formatted,
+        )
+        self.assertEqual(formatted.count("<blockquote>"), 1)
+        self.assertIn(
+            "🌍 <b>CONTEXTO DEL MERCADO</b>\n"
+            "• Contexto uno.\n• Contexto dos.",
+            formatted,
+        )
+        self.assertIn(
+            "\n\n💼 <b>ESTADO DE LA CARTERA</b>\n"
+            "• Cartera uno.\n• Cartera dos.",
+            formatted,
+        )
+
+    def test_telegram_html_chunks_keep_cards_and_split_bullet_sections(self):
         text = (
             "<b>POSICIONES</b>\n\n"
-            "<b>Empresa Uno</b>\n• Motivo breve.\n\n"
+            "<b>Empresa Uno</b> · <i>MANTENER</i>\n• Motivo breve.\n\n"
             "<b>Empresa Dos</b>\n• Otro motivo breve."
         )
 
-        chunks = _telegram_message_chunks(text, max_units=115)
+        chunks = _telegram_html_chunks(text, max_units=115)
 
         self.assertEqual(len(chunks), 2)
         self.assertTrue(
@@ -6873,6 +6939,24 @@ class SentimentTests(unittest.TestCase):
         )
         self.assertTrue(any("Empresa Uno" in chunk for chunk in chunks))
         self.assertTrue(any("Empresa Dos" in chunk for chunk in chunks))
+
+        bullet_section = "<b>RIESGOS</b>\n" + "\n".join(
+            f"• Riesgo {index} con contexto breve."
+            for index in range(8)
+        )
+        split_chunks = _telegram_html_chunks(bullet_section, max_units=115)
+        self.assertGreater(len(split_chunks), 1)
+        self.assertEqual(
+            sum(chunk.count("Riesgo ") for chunk in split_chunks),
+            8,
+        )
+        self.assertTrue(
+            all(
+                chunk.count("<b>") == chunk.count("</b>")
+                and _telegram_html_is_balanced(chunk)
+                for chunk in split_chunks
+            )
+        )
 
     @patch("daily_report.requests.post")
     @patch.dict(
@@ -6946,7 +7030,7 @@ class SentimentTests(unittest.TestCase):
             telegram_summary="palabra " * 1200,
         )
         expected_chunks = len(
-            _telegram_message_chunks(_format_telegram_analysis(analysis))
+            _telegram_html_chunks(_format_telegram_analysis(analysis))
         )
 
         message_ids = send_telegram_alert(
