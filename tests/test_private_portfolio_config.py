@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from fernet_encryption import encrypt_fernet_without_secret_prefixes
+from fernet_encryption import (
+    contains_secret_scanner_pattern,
+    encrypt_fernet_without_secret_prefixes,
+)
 from scripts.export_private_portfolio_config import export_private_config
 from scripts.protect_private_cache import protect_cache
 from scripts.validate_public_portfolio import validate
@@ -16,7 +19,7 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
     def test_fernet_encryption_retries_scanner_prefix_collisions(self):
         fernet = Mock()
         fernet.encrypt.side_effect = [
-            b"token-AKLT-false-positive",
+            b"token-AKLT1234567890ABCDEF-collision",
             b"token-clean",
         ]
 
@@ -26,7 +29,7 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
         self.assertEqual(fernet.encrypt.call_count, 2)
         fernet.encrypt.assert_called_with(b"private")
 
-    def test_public_validator_rejects_scanner_prefix_in_private_token(self):
+    def test_public_validator_rejects_scanner_pattern_in_private_token(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             html_path = root / "index.html"
@@ -40,7 +43,9 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
-                        "private_portfolio_encrypted": "token-AKLT-collision",
+                        "private_portfolio_encrypted": (
+                            "token-AKLT1234567890ABCDEF-collision"
+                        ),
                         "portfolio": {},
                         "charts": {"portfolio": []},
                     }
@@ -50,6 +55,28 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "detector de secretos"):
                 validate(html_path, data_path)
+
+    def test_secret_scanner_patterns_require_key_shaped_tokens(self):
+        key_shaped_tokens = (
+            f"AKLT{'A' * 16}",
+            f"AKIA{'A' * 16}",
+            f"AIza{'a' * 35}",
+            f"ghp_{'a' * 36}",
+            f"gho_{'a' * 36}",
+            f"ghu_{'a' * 36}",
+            f"ghs_{'a' * 36}",
+            f"github_pat_{'a' * 20}",
+            f"sk-{'a' * 20}",
+            f"sk-proj-{'a' * 20}",
+            f"xoxb-{'a' * 10}",
+        )
+        for token in key_shaped_tokens:
+            with self.subTest(token=token[:12]):
+                self.assertTrue(contains_secret_scanner_pattern(token))
+
+        for token in ("AKLT", "AKIA", "AIza", "ghp_", "github_pat_", "sk-abc", "xox"):
+            with self.subTest(token=token):
+                self.assertFalse(contains_secret_scanner_pattern(token))
 
     def test_exports_portfolio_data_locally_without_external_calls(self):
         activity = [

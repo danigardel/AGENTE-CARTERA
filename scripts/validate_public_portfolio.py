@@ -10,7 +10,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from fernet_encryption import contains_secret_scanner_prefix
+from fernet_encryption import contains_secret_scanner_pattern
 
 
 PRIVATE_KEY_PARTS = (
@@ -69,7 +69,7 @@ def validate(html_path: Path, data_path: Path) -> None:
     encrypted_snapshot = data.get("private_portfolio_encrypted")
     if not isinstance(encrypted_snapshot, str):
         raise ValueError("Falta la instantánea privada cifrada.")
-    if contains_secret_scanner_prefix(encrypted_snapshot):
+    if contains_secret_scanner_pattern(encrypted_snapshot):
         raise ValueError(
             "La instantánea privada cifrada contiene un patrón de detector "
             "de secretos."
