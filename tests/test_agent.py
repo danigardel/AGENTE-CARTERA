@@ -449,6 +449,10 @@ class AutonomousAgentTests(unittest.TestCase):
             state_path = root / "agent_state.json"
             with (
                 patch("agent.PORTFOLIO_ACTIVITY_FILE", root / "missing.json"),
+                patch(
+                    "agent.PORTFOLIO",
+                    (PortfolioAsset("Example", "FRESH", 1, 100, "EUR"),),
+                ),
                 patch.dict(
                     "os.environ",
                     {"PORTFOLIO_TRANSACTIONS_CSV": ""},

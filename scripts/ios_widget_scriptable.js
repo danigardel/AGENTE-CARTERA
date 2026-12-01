@@ -21,15 +21,6 @@ function isNumber(value) {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function formatCurrency(value) {
-  if (!isNumber(value)) return "—";
-  return new Intl.NumberFormat("es-ES", {
-    style: "currency",
-    currency: "EUR",
-    maximumFractionDigits: 2,
-  }).format(value);
-}
-
 function formatPercent(value) {
   if (!isNumber(value)) return "—";
   const sign = value > 0 ? "+" : "";
@@ -169,19 +160,14 @@ function addCacheNote(parent, fromCache) {
 function addSmallWidget(widget, data, fromCache) {
   const totals = data.portfolio.totals || {};
   const dailyPct = totals.returns_pct && totals.returns_pct["1D"];
-  const dailyEur = totals.daily_change_eur;
+  const maxPct = totals.returns_pct && totals.returns_pct["MAX"];
   const signal = data.analysis && data.analysis.action_signal;
 
   addText(widget, "MI CARTERA", 10, COLORS.muted, true);
   widget.addSpacer(4);
-  addText(widget, formatCurrency(totals.current_value_eur), 25, COLORS.white, true);
+  addText(widget, `MAX ${formatPercent(maxPct)}`, 20, movementColor(maxPct), true);
   widget.addSpacer(4);
-  const movement = widget.addStack();
-  movement.layoutHorizontally();
-  movement.centerAlignContent();
-  addText(movement, formatCurrency(dailyEur), 13, movementColor(dailyEur), true);
-  movement.addSpacer(6);
-  addText(movement, formatPercent(dailyPct), 12, movementColor(dailyPct), true);
+  addText(widget, `Hoy ${formatPercent(dailyPct)}`, 12, movementColor(dailyPct), true);
   widget.addSpacer(7);
   addSignal(widget, signal);
   widget.addSpacer();
@@ -213,7 +199,7 @@ function addPositions(parent, positions, count) {
     parent.addSpacer(1);
     addText(
       parent,
-      `${formatCurrency(position.current_price_eur)} · ${formatPercent(position.day_delta_pct)}`,
+      `Peso ${formatPercent(position.weight_pct)} · MAX ${formatPercent(position.max_return_pct)}`,
       8,
       COLORS.muted,
       false
@@ -248,12 +234,10 @@ function addMediumWidget(widget, data, fromCache) {
   left.size = new Size(145, 0);
   addText(left, "CARTERA", 9, COLORS.muted, true);
   left.addSpacer(4);
-  addText(left, formatCurrency(totals.current_value_eur), 19, COLORS.white, true);
+  addText(left, `MAX ${formatPercent(totals.returns_pct && totals.returns_pct["MAX"])}`, 16, movementColor(totals.returns_pct && totals.returns_pct["MAX"]), true);
   addText(left, `${formatPercent(dailyPct)} hoy`, 11, movementColor(dailyPct), true);
   left.addSpacer(6);
   addSignal(left, signal);
-  left.addSpacer(5);
-  addText(left, formatCurrency(totals.daily_change_eur), 10, movementColor(totals.daily_change_eur), false);
   left.addSpacer();
   addText(left, getGeneratedTime(data), 8, COLORS.muted, false);
 
@@ -296,9 +280,9 @@ function addLargeWidget(widget, data, fromCache) {
 
   const valueColumn = header.addStack();
   valueColumn.layoutVertically();
-  addText(valueColumn, "VALOR DE CARTERA", 9, COLORS.muted, true);
-  addText(valueColumn, formatCurrency(totals.current_value_eur), 22, COLORS.white, true);
-  addText(valueColumn, `${formatCurrency(totals.daily_change_eur)} · ${formatPercent(dailyPct)}`, 10, movementColor(dailyPct), true);
+  addText(valueColumn, "RENDIMIENTO DE CARTERA", 9, COLORS.muted, true);
+  addText(valueColumn, `MAX ${formatPercent(maxPct)}`, 22, movementColor(maxPct), true);
+  addText(valueColumn, `Hoy ${formatPercent(dailyPct)}`, 10, movementColor(dailyPct), true);
 
   header.addSpacer();
   const metrics = header.addStack();

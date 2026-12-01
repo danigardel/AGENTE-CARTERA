@@ -16,6 +16,7 @@ from daily_report import (
     TIMEZONE,
     PORTFOLIO,
     PORTFOLIO_ACTIVITY_FILE,
+    PORTFOLIO_PRIVATE_INPUTS,
     PortfolioPosition,
     StockReport,
     _telegram_message_chunks,
@@ -784,6 +785,12 @@ def run_agent(
     now = now or datetime.now(TIMEZONE)
     state_path = state_path or STATE_FILE
     local_date = now.astimezone(TIMEZONE).date().isoformat()
+    if (
+        not PORTFOLIO
+        and not PORTFOLIO_PRIVATE_INPUTS["activity"]
+        and not PORTFOLIO_ACTIVITY_FILE.is_file()
+    ):
+        raise ValueError("Configura la cartera privada antes de ejecutar el agente.")
     reports = collect_reports(report_date=now.astimezone(TIMEZONE).date())
     activity_path = PORTFOLIO_ACTIVITY_FILE
     transaction_path = os.getenv("PORTFOLIO_TRANSACTIONS_CSV")
@@ -794,10 +801,11 @@ def run_agent(
     if transaction_path:
         transactions = load_portfolio_transactions(Path(transaction_path))
         assets = portfolio_assets_from_transactions(transactions)
-    elif activity_path.is_file():
+    elif activity_path.is_file() or PORTFOLIO_PRIVATE_INPUTS["activity"]:
         activities = load_portfolio_activity(activity_path)
         transactions = portfolio_transactions_from_activity(activities)
-        assets = portfolio_assets_from_transactions(transactions)
+        if not assets:
+            assets = portfolio_assets_from_transactions(transactions)
     else:
         transactions = []
         assets = PORTFOLIO

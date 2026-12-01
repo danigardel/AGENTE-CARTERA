@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 venv/
 gemini_cache.json
+gemini_cache.json.enc
 ai_provider_state.json
 .ai_provider_state.json
 agent_state.json
@@ -14,3 +15,8 @@ TELEGRAM_BOT_TOKEN.txt
 TELEGRAM_CHAT_ID.txt
 /public/
 /react-portfolio/public/market_data.json
+/portfolio_activity.json
+/private_portfolio_config.json
+/index.html
+/dashboard.html
+/.portfolio-encryption-key

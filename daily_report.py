@@ -29,6 +29,7 @@ import feedparser
 import pandas as pd
 import requests
 import yfinance as yf
+from cryptography.fernet import Fernet
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from ai_providers import (
@@ -515,20 +516,58 @@ class DashboardCharts:
     as_of: str | None = None
 
 
-PORTFOLIO = (
-    PortfolioAsset("Core MSCI World USD (Acc)", "EUNL.DE", 4.100614, 523.52, "EUR"),
-    PortfolioAsset("ASML", "ASME.SG", 0.049265, 65.45, "EUR"),
-    PortfolioAsset("Vistra", "0V6.SG", 0.407497, 50.00, "EUR"),
-    PortfolioAsset("GE Vernova", "Y5C.SG", 0.038649, 30.00, "EUR"),
-    PortfolioAsset("MSCI World Information Tech.", "XDWT.DE", 0.218023, 30.00, "EUR"),
-    PortfolioAsset("Broadcom", "1YD.SG", 0.084104, 25.00, "EUR"),
-    PortfolioAsset("NVIDIA", "NVD.SG", 0.616531, 98.91, "EUR"),
-    PortfolioAsset("Alphabet (A)", "ABEA.SG", 0.357767, 102.00, "EUR"),
-    PortfolioAsset("MercadoLibre", "MLB1.SG", 0.002776, 5.00, "EUR"),
-    PortfolioAsset("Amazon.com", "AMZ.SG", 0.187863, 42.49, "EUR"),
-    PortfolioAsset("Meta Platforms (A)", "FB2A.SG", 0.088198, 50.00, "EUR"),
-)
+def _load_private_portfolio_inputs() -> dict[str, Any]:
+    raw = os.getenv("PORTFOLIO_PRIVATE_DATA_JSON", "").strip()
+    if not raw:
+        return {"portfolio": [], "activity": []}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError("PORTFOLIO_PRIVATE_DATA_JSON no es JSON v?lido.") from error
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("portfolio"), list)
+        or not isinstance(payload.get("activity"), list)
+    ):
+        raise ValueError("PORTFOLIO_PRIVATE_DATA_JSON no tiene el esquema esperado.")
 
+    portfolio = []
+    expected_fields = {"name", "ticker", "shares", "investment_eur", "currency"}
+    for item in payload["portfolio"]:
+        if not isinstance(item, dict) or set(item) != expected_fields:
+            raise ValueError("La configuraci?n privada de posiciones no es v?lida.")
+        try:
+            shares = float(item["shares"])
+            investment_eur = float(item["investment_eur"])
+        except (TypeError, ValueError) as error:
+            raise ValueError("La configuraci?n privada de posiciones no es v?lida.") from error
+        if (
+            not isinstance(item["name"], str)
+            or not isinstance(item["ticker"], str)
+            or not isinstance(item["currency"], str)
+            or not item["name"].strip()
+            or not item["ticker"].strip()
+            or not item["currency"].strip()
+            or not math.isfinite(shares)
+            or not math.isfinite(investment_eur)
+            or shares <= 0
+            or investment_eur < 0
+        ):
+            raise ValueError("La configuraci?n privada de posiciones no es v?lida.")
+        portfolio.append(
+            PortfolioAsset(
+                name=item["name"].strip(),
+                ticker=item["ticker"].strip(),
+                shares=shares,
+                investment_eur=investment_eur,
+                currency=item["currency"].strip().upper(),
+            )
+        )
+    return {"portfolio": portfolio, "activity": payload["activity"]}
+
+
+PORTFOLIO_PRIVATE_INPUTS = _load_private_portfolio_inputs()
+PORTFOLIO = tuple(PORTFOLIO_PRIVATE_INPUTS["portfolio"])
 PORTFOLIO_TICKER_CURRENCIES = {
     "NVD.SG": "EUR",
     "ABEA.SG": "EUR",
@@ -3479,7 +3518,10 @@ def load_portfolio_transactions(path: Path) -> list[PortfolioTransaction]:
 
 
 def load_portfolio_activity(path: Path) -> list[PortfolioActivity]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    if path == PORTFOLIO_ACTIVITY_FILE and PORTFOLIO_PRIVATE_INPUTS["activity"]:
+        payload = PORTFOLIO_PRIVATE_INPUTS["activity"]
+    else:
+        payload = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(payload, list):
         raise ValueError("El archivo de movimientos debe contener una lista JSON")
 
@@ -10354,6 +10396,198 @@ def build_market_data(
     return _json_safe(market_data)
 
 
+_PRIVATE_PORTFOLIO_FIELD_TOKENS = (
+    "amount",
+    "cost",
+    "investment",
+    "lot",
+    "price",
+    "profit",
+    "pnl",
+    "quantity",
+    "share",
+    "transaction",
+    "value",
+)
+_EURO_AMOUNT_PATTERN = re.compile(
+    r"(?<![\w])(?:€\s*)?[+-]?\d[\d.,\s]*\s*(?:€|EUR)(?!\w)",
+    re.IGNORECASE,
+)
+_UNIT_COUNT_PATTERN = re.compile(
+    r"(?<![\w])[+-]?\d+(?:[.,]\d+)?\s*"
+    r"(?:acciones?|participaciones|unidades|shares)\b",
+    re.IGNORECASE,
+)
+
+
+def _redact_private_text(value: str) -> str:
+    value = _EURO_AMOUNT_PATTERN.sub("importe privado", value)
+    return _UNIT_COUNT_PATTERN.sub("posición privada", value)
+
+
+def _public_safe_tree(value: Any, *, filter_private_fields: bool = True) -> Any:
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            normalized_key = str(key).casefold()
+            if filter_private_fields and (
+                normalized_key in {"shares", "quantity", "portfolio_activity"}
+                or normalized_key.endswith("_eur")
+                or any(
+                    token in normalized_key
+                    for token in _PRIVATE_PORTFOLIO_FIELD_TOKENS
+                )
+            ):
+                continue
+            result[key] = _public_safe_tree(
+                item,
+                filter_private_fields=filter_private_fields,
+            )
+        return result
+    if isinstance(value, list):
+        return [
+            _public_safe_tree(item, filter_private_fields=filter_private_fields)
+            for item in value
+        ]
+    if isinstance(value, str):
+        return _redact_private_text(value)
+    return value
+
+
+def _public_chart_payload(charts: dict[str, Any]) -> dict[str, Any]:
+    public = _public_safe_tree(charts)
+    public["watchlist"] = _public_safe_tree(
+        charts.get("watchlist", []),
+        filter_private_fields=False,
+    )
+    public["portfolio"] = [
+        {
+            key: _public_safe_tree(value)
+            for key, value in item.items()
+            if key
+            in {
+                "ticker",
+                "name",
+                "change_pct",
+                "market_date",
+                "market_timezone",
+                "current_day",
+                "weight_pct",
+                "returns_pct_by_period",
+            }
+        }
+        for item in charts.get("portfolio", [])
+        if isinstance(item, dict)
+    ]
+    public["portfolio_history_series"] = []
+    public["portfolio_profit_series"] = []
+    public["portfolio_intraday_profit_series"] = []
+    public["portfolio_transaction_events"] = []
+    public.pop("portfolio_value_eur", None)
+    return public
+
+
+def public_market_data(
+    market_data: dict[str, Any],
+    encrypted_private_snapshot: str,
+) -> dict[str, Any]:
+    public = _public_safe_tree(market_data, filter_private_fields=False)
+    public["analysis"] = _public_safe_tree(market_data.get("analysis"))
+    public["buy_the_dip_candidates"] = _public_safe_tree(
+        market_data.get("buy_the_dip_candidates", [])
+    )
+    public["price_floors"] = _public_safe_tree(
+        market_data.get("price_floors", {})
+    )
+    public["quant_summary"] = _public_safe_tree(
+        market_data.get("quant_summary", {})
+    )
+    private_portfolio = market_data.get("portfolio", {})
+    private_positions = (
+        private_portfolio.get("positions", [])
+        if isinstance(private_portfolio, dict)
+        else []
+    )
+    totals = (
+        private_portfolio.get("totals", {})
+        if isinstance(private_portfolio, dict)
+        else {}
+    )
+    total_value = _finite_float(totals.get("current_value_eur"))
+    positions = []
+    for position in private_positions:
+        if not isinstance(position, dict):
+            continue
+        value = _finite_float(position.get("current_value_eur"))
+        positions.append(
+            {
+                "ticker": position.get("ticker"),
+                "name": position.get("name"),
+                "asset_class": position.get("asset_class"),
+                "instrument_type": position.get("instrument_type"),
+                "currency": position.get("currency"),
+                "weight_pct": (
+                    round(value / total_value * 100, 4)
+                    if value is not None and total_value and total_value > 0
+                    else None
+                ),
+                "day_delta_pct": position.get("day_delta_pct"),
+                "returns_pct": position.get("returns_pct", {}),
+                "max_return_pct": position.get("max_return_pct"),
+                "quote_is_stale": position.get("quote_is_stale"),
+                "price_date": position.get("price_date"),
+                "sector": position.get("sector"),
+                "risk_zones": _public_safe_tree(position.get("risk_zones")),
+                "rotation_signal": _public_safe_tree(
+                    position.get("rotation_signal")
+                ),
+                "sell_signals": _public_safe_tree(
+                    position.get("sell_signals")
+                ),
+                "price_floor": _public_safe_tree(position.get("price_floor")),
+                "warning": _redact_private_text(
+                    str(position.get("warning") or "")
+                ),
+            }
+        )
+    public["portfolio"] = {
+        "positions": positions,
+        "totals": {
+            "valuation_complete": totals.get("valuation_complete"),
+            "priced_positions": totals.get("priced_positions"),
+            "position_count": totals.get("position_count"),
+            "total_return_pct": totals.get("total_return_pct"),
+            "returns_pct": totals.get("returns_pct", {}),
+        },
+    }
+    public["charts"] = _public_chart_payload(
+        market_data.get("charts", {})
+    )
+    public.pop("portfolio_activity", None)
+    public["private_portfolio_encrypted"] = encrypted_private_snapshot
+    return _json_safe(public)
+
+
+def encrypt_private_snapshot(
+    private_html: str,
+    market_data: dict[str, Any],
+) -> str:
+    key = os.getenv("PORTFOLIO_ENCRYPTION_KEY", "").strip()
+    if not key:
+        raise ValueError("PORTFOLIO_ENCRYPTION_KEY no está configurada.")
+    try:
+        cipher = Fernet(key.encode("ascii"))
+        payload = json.dumps(
+            {"html": private_html, "market_data": market_data},
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (UnicodeEncodeError, TypeError, ValueError) as error:
+        raise ValueError("No se pudo preparar la instantánea privada.") from error
+    return cipher.encrypt(payload).decode("ascii")
+
+
 def collect_market_events(
     reports: list[StockReport],
     as_of: date | None = None,
@@ -10407,6 +10641,103 @@ def _format_live_number(value: float | None) -> str:
     if value is None:
         return "—"
     return f"{value:,.2f}"
+
+
+def _public_portfolio_section(
+    portfolio: list[PortfolioPosition],
+) -> str:
+    total_value = sum(
+        _finite_float(position.current_value_eur) or 0
+        for position in portfolio
+    )
+
+    def format_percent(value: float | None) -> str:
+        numeric = _finite_float(value)
+        if numeric is None:
+            return "—"
+        return f"{numeric:+.2f} %"
+
+    rows = []
+    for position in portfolio:
+        current_value = _finite_float(position.current_value_eur)
+        weight = (
+            current_value / total_value * 100
+            if current_value is not None and total_value > 0
+            else None
+        )
+        weight_text = f"{weight:.2f} %" if weight is not None else "—"
+        max_return = _finite_float(position.max_return_pct)
+        rows.append(
+            "<tr>"
+            f'<th scope="row">{_esc(position.asset.name)} '
+            f'<span class="portfolio-asset-ticker">{_esc(position.asset.ticker)}</span></th>'
+            f"<td>{weight_text}</td>"
+            f"<td>{format_percent(position.returns_pct.get('1D'))}</td>"
+            f"<td>{format_percent(position.returns_pct.get('1W'))}</td>"
+            f"<td>{format_percent(position.returns_pct.get('1M'))}</td>"
+            f"<td>{format_percent(position.returns_pct.get('6M'))}</td>"
+            f"<td>{format_percent(position.returns_pct.get('1Y'))}</td>"
+            f"<td>{format_percent(max_return)}</td>"
+            "</tr>"
+        )
+    total_invested = sum(position.asset.investment_eur for position in portfolio)
+    portfolio_return = (
+        (total_value / total_invested - 1) * 100
+        if total_value > 0 and total_invested > 0
+        else None
+    )
+    return f"""<section id="portfolio" class="dashboard-view" aria-label="Mi cartera" hidden>
+      <section aria-labelledby="portfolio-title">
+        <div class="section-heading"><h2 id="portfolio-title">Mi cartera</h2>
+          <span>Importes y unidades protegidos · distribución y rendimiento en porcentajes</span></div>
+        <div class="portfolio-panel">
+          <p class="portfolio-total">Rendimiento MAX ponderado:
+            <strong>{format_percent(portfolio_return)}</strong></p>
+          <div class="portfolio-visualizations">
+            <article class="market-chart-card chart-resize-target">
+              <h3>Mapa de calor · Mi cartera</h3>
+              <svg id="portfolio-heatmap" class="heatmap-chart" role="img"
+                aria-label="Mapa de calor de rendimientos porcentuales de la cartera"></svg>
+            </article>
+            <article class="market-chart-card chart-resize-target">
+              <h3>Cartera vs. referencias</h3>
+              <p id="portfolio-average-chart-status" class="chart-status" aria-live="polite">Calculando rendimientos…</p>
+              <svg id="portfolio-average-chart" class="average-chart" role="img"
+                aria-label="Rendimiento porcentual de la cartera frente a índices"></svg>
+            </article>
+          </div>
+          <div class="portfolio-table-wrap">
+            <table class="portfolio-table">
+              <thead><tr><th scope="col">Activo</th><th scope="col">Peso</th>
+                <th scope="col">1D</th><th scope="col">1W</th><th scope="col">1M</th>
+                <th scope="col">6M</th><th scope="col">1Y</th><th scope="col">MAX</th></tr></thead>
+              <tbody>{"".join(rows) or '<tr><td colspan="8">No hay porcentajes de cartera disponibles.</td></tr>'}</tbody>
+            </table>
+          </div>
+          <p class="portfolio-note">Para consultar importes, unidades y el análisis completo,
+            autentícate con la cuenta autorizada desde el botón superior.</p>
+        </div>
+      </section>
+    </section>"""
+
+
+def _replace_portfolio_section(document: str, replacement: str) -> str:
+    start = document.find('<section id="portfolio"')
+    if start < 0:
+        raise ValueError("No se encontró la sección de cartera del dashboard.")
+    opening_end = document.find(">", start)
+    if opening_end < 0:
+        raise ValueError("La sección de cartera del dashboard está incompleta.")
+    depth = 1
+    section_pattern = re.compile(r"</?section\b[^>]*>", re.IGNORECASE)
+    for match in section_pattern.finditer(document, opening_end + 1):
+        if match.group(0).startswith("</"):
+            depth -= 1
+            if depth == 0:
+                return document[:start] + replacement + document[match.end():]
+        else:
+            depth += 1
+    raise ValueError("La sección de cartera del dashboard no está cerrada.")
 
 
 def _headline_html(headline: Headline) -> str:
@@ -10700,6 +11031,12 @@ def _analysis_section(
     )
 
 
+def _public_analysis(analysis: PortfolioAnalysis | None) -> PortfolioAnalysis | None:
+    if analysis is None:
+        return None
+    return PortfolioAnalysis(**_public_safe_tree(asdict(analysis)))
+
+
 def _last_good_analysis_for_dashboard(
     cache_path: Path,
 ) -> PortfolioAnalysis | None:
@@ -10816,6 +11153,7 @@ CHAT_SCRIPT = """<script>
   const configElement = document.getElementById('chat-config');
   const notice = document.getElementById('chat-config-notice');
   const signIn = document.getElementById('chat-google-button');
+  const privateViewButton = document.getElementById('portfolio-private-button');
   const signOut = document.getElementById('chat-signout');
   const userStatus = document.getElementById('chat-user-status');
   const form = document.getElementById('chat-form');
@@ -10902,6 +11240,7 @@ CHAT_SCRIPT = """<script>
     userStatus.textContent = 'Servicio pendiente de configuración';
     form.hidden = true;
     signIn.hidden = true;
+    if (privateViewButton) privateViewButton.hidden = true;
     signOut.hidden = true;
     clearButton.hidden = true;
     return;
@@ -10925,6 +11264,7 @@ CHAT_SCRIPT = """<script>
           ? 'Sesión autenticada'
           : 'No se pudo iniciar sesión';
         signIn.hidden = Boolean(credential);
+        if (privateViewButton) privateViewButton.hidden = !credential;
         signOut.hidden = !credential;
         input.disabled = !credential;
         setControls();
@@ -10962,9 +11302,51 @@ CHAT_SCRIPT = """<script>
     clearTranscript();
     userStatus.textContent = 'Sesión cerrada';
     signIn.hidden = false;
+    if (privateViewButton) privateViewButton.hidden = true;
     signOut.hidden = true;
     input.disabled = true;
     setControls();
+  });
+  privateViewButton?.addEventListener('click', async () => {
+    if (!credential || isSending) return;
+    privateViewButton.disabled = true;
+    setStatus('Verificando autorización y cargando la vista privada…');
+    try {
+      const response = await fetch(`${apiUrl}/portfolio/dashboard`, {
+        headers: {Authorization: `Bearer ${credential}`}
+      });
+      if (!response.ok) {
+        let detail = `El servicio respondió con HTTP ${response.status}.`;
+        try {
+          const errorBody = await response.json();
+          if (typeof errorBody.detail === 'string') detail = errorBody.detail;
+        } catch {
+          // Keep the HTTP status when the server does not return JSON.
+        }
+        if (response.status === 401 || response.status === 403) {
+          credential = '';
+          signIn.hidden = false;
+          privateViewButton.hidden = true;
+          signOut.hidden = true;
+          userStatus.textContent = 'Sesión caducada o cuenta no autorizada';
+        }
+        throw new Error(detail);
+      }
+      const privateHtml = await response.text();
+      if (!privateHtml.toLowerCase().startsWith('<!doctype html>')) {
+        throw new Error('El servicio no devolvió una vista privada válida.');
+      }
+      document.open();
+      document.write(privateHtml);
+      document.close();
+    } catch (error) {
+      setStatus(
+        error instanceof Error ? error.message : 'No se pudo abrir la vista privada.',
+        true
+      );
+    } finally {
+      if (privateViewButton.isConnected) privateViewButton.disabled = false;
+    }
   });
   clearButton.addEventListener('click', clearTranscript);
   input.addEventListener('input', setControls);
@@ -12474,6 +12856,7 @@ def render_dashboard(
     portfolio_activity: list[PortfolioActivity] | None = None,
     vix: dict[str, float | None] | None = None,
     floor_statuses: dict[str, dict[str, Any]] | None = None,
+    private_view: bool = True,
 ) -> str:
     generated_at = generated_at or datetime.now(TIMEZONE)
     portfolio = portfolio or []
@@ -13501,6 +13884,8 @@ def render_dashboard(
     )
     chart_payload_data = asdict(chart_data)
     chart_payload_data.pop("portfolio_calendar_returns", None)
+    if not private_view:
+        chart_payload_data = _public_chart_payload(chart_payload_data)
     for group in ("watchlist", "portfolio"):
         for item in chart_payload_data[group]:
             item["name"] = _heatmap_label(item["name"])
@@ -13577,6 +13962,20 @@ def render_dashboard(
         if os.getenv("CHAT_GOOGLE_CLIENT_ID", "").strip()
         else ""
     )
+    private_session_banner_html = (
+        '<aside class="private-session-banner" role="status">'
+        '<span>Vista privada autenticada · no compartas esta pantalla</span>'
+        '<button id="private-view-exit" class="chat-button" type="button">'
+        'Volver a porcentajes</button></aside>'
+        if private_view
+        else ""
+    )
+    private_session_script = (
+        "<script>document.getElementById('private-view-exit').addEventListener("
+        "'click', () => window.location.replace(window.location.pathname));</script>"
+        if private_view
+        else ""
+    )
     portfolio_history_chart_html = (
         '<article class="market-chart-card chart-resize-target portfolio-history-card">'
         '<div class="section-heading"><h3>Beneficio neto de la cartera</h3></div>'
@@ -13589,7 +13988,7 @@ def render_dashboard(
         else ""
     )
 
-    return f"""<!doctype html>
+    dashboard_html = f"""<!doctype html>
 <html lang="es">
 <head>
   <meta charset="utf-8">
@@ -13638,6 +14037,15 @@ def render_dashboard(
     h1 {{ font-size: clamp(28px, 4vw, 42px); letter-spacing: -.04em; line-height: 1.1; margin: 7px 0; text-wrap: balance; }}
     .subtitle, .muted {{ color: var(--text-secondary); }}
     .updated {{ color: var(--text-secondary); font-size: 13px; text-align: right; font-variant-numeric: tabular-nums; }}
+    .private-view-link {{ display: inline-flex; margin-top: 6px; padding: 3px 8px;
+      border: 1px solid var(--border); border-radius: 8px; color: var(--text-secondary);
+      font-size: 11px; font-weight: 600; }}
+    .private-view-link:hover {{ background: var(--surface-hover); color: var(--text-primary); text-decoration: none; }}
+    .private-view-link:focus-visible {{ outline: 2px solid var(--focus); outline-offset: 2px; }}
+    .private-session-banner {{ display: flex; flex-wrap: wrap; align-items: center;
+      justify-content: space-between; gap: 8px 16px; margin: 0 0 16px; padding: 10px 12px;
+      border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+      color: var(--text-secondary); font-size: 12px; }}
     .live-quotes-status {{ display: block; margin-top: 5px; font-size: 11px; }}
     .live-quotes-status[hidden] {{ display: none; }}
     .live-quotes-status[data-state="success"] {{ color: var(--positive); }}
@@ -14028,8 +14436,10 @@ def render_dashboard(
       </div>
       <div class="updated">Actualizado<br><strong>{_esc(generated_at.strftime("%d/%m/%Y · %H:%M %Z"))}</strong>
         <span id="live-quotes-status" class="live-quotes-status" role="status" aria-live="polite" hidden></span>
+        <br><a class="private-view-link" href="#assistant">Ver importes en €</a>
       </div>
     </header>
+    {private_session_banner_html}
     <nav class="section-nav" aria-label="Navegación principal">
       <a href="#market" aria-current="page">Mercado</a>
       <a href="#portfolio">Cartera</a>
@@ -14130,7 +14540,14 @@ def render_dashboard(
 {_portfolio_activity_section(portfolio_activity)}{portfolio_warning_html}
       </div>
     </section>
-    {_analysis_section(analysis, _build_quant_summary(reports, portfolio, market_events, generated_at))}
+    {_analysis_section(
+        analysis if private_view else _public_analysis(analysis),
+        (
+            _build_quant_summary(reports, portfolio, market_events, generated_at)
+            if private_view
+            else None
+        ),
+    )}
     </section>
     <section id="watchlist" class="dashboard-view" aria-label="Seguimiento de mercado" hidden>
     {dip_candidates_html}
@@ -14218,10 +14635,11 @@ def render_dashboard(
       <div class="chat-panel">
         <div class="chat-intro">
           <h3>Pregunta sobre tu cartera y el mercado</h3>
-          <p>El asistente consulta la instantánea pública del dashboard y transmite la respuesta a medida que se genera.</p>
+          <p>El asistente consulta los datos autorizados de la cartera y transmite la respuesta a medida que se genera.</p>
         </div>
         <div class="chat-auth" aria-label="Autenticación del asistente">
           <div id="chat-google-button"></div>
+          <button id="portfolio-private-button" class="chat-button" type="button" hidden>Ver cartera en €</button>
           <button id="chat-signout" class="chat-button" type="button" hidden>Cerrar sesión</button>
           <span id="chat-user-status" class="chat-user-status"></span>
         </div>
@@ -14238,7 +14656,7 @@ def render_dashboard(
           </div>
           <p id="chat-status" class="chat-status" role="status" aria-live="polite"></p>
         </form>
-        <p class="chat-disclaimer">Tu consulta y el historial de esta pestaña se envían a Google Gemini junto con los datos públicos. La aplicación no guarda el historial en una base de datos. La respuesta puede contener errores y no constituye una recomendación de inversión.</p>
+        <p class="chat-disclaimer">Las consultas autorizadas envían el mensaje, hasta 12 turnos previos y datos de cartera a Google Gemini. La aplicación no guarda el historial en una base de datos. La respuesta puede contener errores y no constituye una recomendación de inversión.</p>
       </div>
     </section>
     <footer>Fuentes: Google News RSS, Google Translate, Yahoo Finance (vía yfinance) y Gemini API. Datos informativos, no asesoramiento financiero.</footer>
@@ -14252,9 +14670,16 @@ def render_dashboard(
 {PORTFOLIO_SCRIPT}
 {CHARTS_SCRIPT}
 {CHAT_SCRIPT}
+{private_session_script}
 </body>
 </html>
 """
+    if private_view:
+        return dashboard_html
+    return _replace_portfolio_section(
+        dashboard_html,
+        _public_portfolio_section(portfolio),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -14319,15 +14744,25 @@ def main() -> int:
         except (OSError, ValueError) as error:
             logging.error("No se pudo cargar el CSV de cartera: %s", error)
             return 2
-    elif args.portfolio_activity or PORTFOLIO_ACTIVITY_FILE.is_file():
+    elif (
+        args.portfolio_activity
+        or PORTFOLIO_ACTIVITY_FILE.is_file()
+        or PORTFOLIO_PRIVATE_INPUTS["activity"]
+    ):
         activity_path = Path(args.portfolio_activity or PORTFOLIO_ACTIVITY_FILE)
         try:
             portfolio_activity = load_portfolio_activity(activity_path)
             transactions = portfolio_transactions_from_activity(portfolio_activity)
-            assets = portfolio_assets_from_transactions(transactions)
+            if not assets:
+                assets = portfolio_assets_from_transactions(transactions)
         except (OSError, ValueError) as error:
             logging.error("No se pudo cargar el historial de cartera: %s", error)
             return 2
+    if not assets:
+        logging.error(
+            "Configura PORTFOLIO_PRIVATE_DATA_JSON antes de generar la cartera."
+        )
+        return 2
     reports = collect_reports()
     enrich_reports_with_rsi14(reports)
     portfolio = fetch_portfolio(assets, reports=reports)
@@ -14373,6 +14808,20 @@ def main() -> int:
     )
     market_events = collect_market_events(reports)
     vix = fetch_vix_data()
+    private_html = None
+    if not args.no_html or args.data_output:
+        private_html = render_dashboard(
+            reports,
+            generated_at=generated_at,
+            portfolio=portfolio,
+            analysis=analysis,
+            chart_data=chart_data,
+            market_events=market_events,
+            portfolio_activity=portfolio_activity,
+            vix=vix,
+            floor_statuses=floor_statuses,
+            private_view=True,
+        )
     if not args.no_html:
         report_html = render_dashboard(
             reports,
@@ -14384,6 +14833,7 @@ def main() -> int:
             portfolio_activity=portfolio_activity,
             vix=vix,
             floor_statuses=floor_statuses,
+            private_view=False,
         )
         output_path = Path(args.output)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -14406,6 +14856,18 @@ def main() -> int:
             ),
             vix=vix,
             floor_statuses=floor_statuses,
+        )
+        try:
+            encrypted_private_snapshot = encrypt_private_snapshot(
+                private_html or "",
+                market_data,
+            )
+        except ValueError as error:
+            logging.error("No se pudo proteger la cartera: %s", error)
+            return 2
+        market_data = public_market_data(
+            market_data,
+            encrypted_private_snapshot,
         )
         data_path = Path(args.data_output)
         data_path.parent.mkdir(parents=True, exist_ok=True)

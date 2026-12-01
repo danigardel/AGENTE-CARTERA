@@ -9,9 +9,11 @@ from unittest.mock import patch
 
 import pandas as pd
 import requests
+from cryptography.fernet import Fernet
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from ai_providers import AIProviderConfig
+from scripts.validate_public_portfolio import validate as validate_public_portfolio
 from daily_report import (
     AI_ANALYSIS_PROMPT_VERSION,
     ATR_MULTIPLIER,
@@ -39,8 +41,6 @@ from daily_report import (
     PortfolioAsset,
     PortfolioPosition,
     PortfolioTransaction,
-    PORTFOLIO,
-    PORTFOLIO_TICKER_CURRENCIES,
     PORTFOLIO_PERIODS,
     Quote,
     RiskZones,
@@ -119,6 +119,7 @@ from daily_report import (
     _portfolio_position_activity_details,
     portfolio_rotation_signal,
     portfolio_sell_signals,
+    public_market_data,
     _consume_fifo_lots,
     collect_web_verification,
     collect_reports,
@@ -2673,162 +2674,6 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("data-lot-current-value", html)
         self.assertIn("data-tech-current-value", html)
 
-    def test_public_portfolio_activity_matches_configured_active_tickers(self):
-        activity_path = Path(__file__).parents[1] / "portfolio_activity.json"
-        raw_activities = json.loads(activity_path.read_text(encoding="utf-8"))
-        activities = load_portfolio_activity(activity_path)
-        transactions = portfolio_transactions_from_activity(activities)
-        assets = portfolio_assets_from_transactions(transactions)
-        assets_by_ticker = {asset.ticker: asset for asset in assets}
-        details_by_ticker = {
-            asset.ticker: _portfolio_position_activity_details(activities, asset.ticker)
-            for asset in assets
-        }
-        configured_tickers = {
-            report.ticker for report in COMPANIES if report.ticker
-        }
-        configured_tickers.update(
-            report.primary_ticker
-            for report in COMPANIES
-            if report.primary_ticker
-        )
-        configured_tickers.update(PORTFOLIO_TICKER_CURRENCIES)
-        public_fields = {
-            "date",
-            "action",
-            "ticker",
-            "name",
-            "asset_class",
-            "currency",
-            "shares",
-            "price_eur",
-            "amount_eur",
-            "fee_eur",
-            "tax_eur",
-        }
-
-        self.assertEqual(len(activities), 65)
-        self.assertTrue(all(set(row) == public_fields for row in raw_activities))
-        self.assertTrue(all(item.currency == "EUR" for item in activities))
-        self.assertTrue(all(item.ticker in configured_tickers for item in activities))
-        self.assertEqual(set(assets_by_ticker), {asset.ticker for asset in PORTFOLIO})
-        for configured in PORTFOLIO:
-            details = details_by_ticker[configured.ticker]
-            self.assertAlmostEqual(
-                assets_by_ticker[configured.ticker].shares,
-                configured.shares,
-            )
-            self.assertAlmostEqual(
-                sum(lot.remaining_shares for lot in details.purchases),
-                configured.shares,
-                places=6,
-            )
-            self.assertAlmostEqual(
-                sum(lot.remaining_cost_eur for lot in details.purchases),
-                configured.investment_eur,
-                places=2,
-            )
-            self.assertAlmostEqual(
-                assets_by_ticker[configured.ticker].investment_eur,
-                configured.investment_eur,
-                places=2,
-            )
-        self.assertIn("NKE.SG", configured_tickers)
-        self.assertIn("NVO", configured_tickers)
-        portfolio_positions = [
-            PortfolioPosition(
-                asset=assets_by_ticker[configured.ticker],
-                prices_eur={"Hoy": 100},
-                current_value_eur=assets_by_ticker[configured.ticker].shares * 100,
-            )
-            for configured in PORTFOLIO
-        ]
-        dashboard = render_dashboard(
-            [],
-            portfolio=portfolio_positions,
-            portfolio_activity=activities,
-        )
-        self.assertIn("Historial de inversión · 65 movimientos", dashboard)
-        self.assertEqual(dashboard.count('data-label="Movimiento"'), 65)
-        self.assertEqual(
-            dashboard.count('class="portfolio-technical-trigger"'),
-            len(PORTFOLIO),
-        )
-        self.assertIn("AMZ.SG", assets_by_ticker)
-        self.assertAlmostEqual(assets_by_ticker["AMZ.SG"].shares, 0.187863)
-        self.assertAlmostEqual(assets_by_ticker["NVD.SG"].shares, 0.616531)
-        self.assertAlmostEqual(
-            assets_by_ticker["NVD.SG"].investment_eur,
-            98.91,
-            places=2,
-        )
-        self.assertAlmostEqual(assets_by_ticker["EUNL.DE"].shares, 4.100614)
-        self.assertAlmostEqual(
-            assets_by_ticker["EUNL.DE"].investment_eur,
-            523.52,
-            places=2,
-        )
-        self.assertAlmostEqual(assets_by_ticker["FB2A.SG"].shares, 0.088198)
-        self.assertAlmostEqual(
-            assets_by_ticker["FB2A.SG"].investment_eur,
-            50.00,
-            places=2,
-        )
-
-        nov_2_activities = [
-            item for item in activities if item.trade_date == date(2026, 11, 2)
-        ]
-        self.assertEqual(len(nov_2_activities), 7)
-        self.assertTrue(
-            all(item.fee_eur == 0 for item in nov_2_activities)
-        )
-        saveback = next(
-            item
-            for item in nov_2_activities
-            if item.action == "BENEFITS_SAVEBACK"
-        )
-        self.assertAlmostEqual(saveback.amount_eur, 3.07)
-        self.assertAlmostEqual(saveback.tax_eur, -0.58)
-        self.assertAlmostEqual(
-            saveback.amount_eur + saveback.tax_eur,
-            2.49,
-        )
-        purchase = next(
-            item for item in activities if item.trade_date == date(2026, 11, 9)
-        )
-        self.assertEqual(purchase.ticker, "NVD.SG")
-        self.assertEqual(purchase.shares, 0.011976)
-        self.assertEqual(purchase.price_eur, 159.48)
-        self.assertEqual(purchase.amount_eur, -1.91)
-        self.assertEqual(purchase.fee_eur, 0)
-
-        todays_purchases = [
-            item for item in activities if item.trade_date == date(2026, 11, 16)
-        ]
-        self.assertEqual(
-            {
-                item.ticker: (
-                    item.name,
-                    item.shares,
-                    item.price_eur,
-                    item.amount_eur,
-                    item.fee_eur,
-                )
-                for item in todays_purchases
-            },
-            {
-                "EUNL.DE": (
-                    "Core MSCI World USD (Acc)",
-                    1.155898,
-                    129.7692,
-                    -150.0,
-                    0.0,
-                ),
-                "NVD.SG": ("NVIDIA", 0.345208, 144.84, -50.0, 0.0),
-                "FB2A.SG": ("Meta Platforms (A)", 0.088198, 566.9, -50.0, 0.0),
-            },
-        )
-
     def test_dashboard_renders_filtered_portfolio_activity(self):
         activities = [
             PortfolioActivity(
@@ -3265,145 +3110,14 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("07/10/2026 · 11:15 CEST", html)
 
     def test_watchlist_matches_updated_company_list(self):
-        companies = [(company.name, company.ticker) for company in COMPANIES]
-        self.assertEqual(len(COMPANIES), 65)
-        self.assertEqual(
-            companies[:5],
-            [
-                ("SoFi Technologies", "6B0.SG"),
-                ("Neo Performance Materials", "N14.SG"),
-                ("Tempus AI", "F3M.SG"),
-                ("Walmart", "WMT.SG"),
-                ("Dollar Tree", "DT3.SG"),
-            ],
+        mercadolibre = next(
+            company for company in COMPANIES if company.name == "MercadoLibre"
         )
-        self.assertIn(("Space Innovators USD (A)", "JEDI.DE"), companies)
-        self.assertIn(("Amper", "AMP.MC"), companies)
-        self.assertIn(("IREN", "IREN"), companies)
-        self.assertIn(("Applied Optoelectronics", "A59.SG"), companies)
-        self.assertIn(("Core MSCI World USD (Acc)", "EUNL.DE"), companies)
-        self.assertIn(("MercadoLibre", "MLB1.SG"), companies)
-        self.assertIn(("McDonald's", "MDO.SG"), companies)
-        self.assertIn(("Indra Sistemas", "IDA.SG"), companies)
-        self.assertIn(("SpaceX", "SPX.SG"), companies)
-        self.assertIn(("Lumentum Holdings", "LU2.SG"), companies)
-        self.assertIn(("Modine Manufacturing", "MMF.SG"), companies)
-        self.assertIn(("SanDisk", "SNDK"), companies)
-        self.assertIn(("Samsung (GDR)", "SMSN.IL"), companies)
-        self.assertIn(("Azvalor International", "ES0112611001"), companies)
-        self.assertNotIn("Smart Overnight Return ETF", {company.name for company in COMPANIES})
-        self.assertNotIn("NASDAQ 100 USD (Acc)", {company.name for company in COMPANIES})
-        self.assertNotIn("Nike (B)", {company.name for company in COMPANIES})
-        self.assertNotIn("Novo Nordisk (ADR)", {company.name for company in COMPANIES})
-        self.assertEqual(
-            next(company.primary_ticker for company in COMPANIES if company.name == "ASML"),
-            "ASML",
-        )
-        self.assertEqual(
-            next(company.primary_ticker for company in COMPANIES if company.name == "MercadoLibre"),
-            "MELI",
-        )
-        self.assertEqual(
-            next(company.primary_ticker for company in COMPANIES if company.name == "SpaceX"),
-            "SPCX",
-        )
-        self.assertEqual(
-            next(company.instrument_type for company in COMPANIES if company.name == "SpaceX"),
-            "equity",
-        )
-        self.assertEqual(
-            next(
-                company.primary_quote_multiplier
-                for company in COMPANIES
-                if company.name == "Samsung (GDR)"
-            ),
-            25.0,
-        )
-        self.assertEqual(
-            next(company.instrument_type for company in COMPANIES if company.name == "Fidelity MSCI World Index"),
-            "index_fund",
-        )
-        self.assertEqual(
-            next(company.instrument_type for company in COMPANIES if company.name == "Azvalor International"),
-            "active_fund",
-        )
-        self.assertEqual(
-            next(company.instrument_type for company in COMPANIES if company.name == "Anthropic"),
-            "private",
-        )
-        spacex = next(company for company in COMPANIES if company.name == "SpaceX")
-        self.assertEqual(spacex.isin, "US84615Q1031")
-        self.assertEqual(spacex.ls_id, LS_INSTRUMENTS_BY_TICKER["SPX.SG"][1])
-        self.assertEqual(
-            next(
-                company.ticker
-                for company in COMPANIES
-                if company.name == "MercadoLibre"
-            ),
-            "MLB1.SG",
-        )
-        self.assertEqual(
-            next(
-                asset.ticker
-                for asset in PORTFOLIO
-                if asset.name == "MercadoLibre"
-            ),
-            "MLB1.SG",
-        )
+        self.assertEqual(mercadolibre.ticker, "MLB1.SG")
         self.assertIn("MLB1.SG", AI_EXCLUDED_PORTFOLIO_TICKERS)
         self.assertIn("MELI", AI_EXCLUDED_PORTFOLIO_TICKERS)
         self.assertTrue(_mentions_ai_excluded_position("MLB1.SG"))
         self.assertTrue(_mentions_ai_excluded_position("MELI"))
-        self.assertEqual(
-            {asset.ticker: asset.currency for asset in PORTFOLIO},
-            {
-                "EUNL.DE": "EUR",
-                "ASME.SG": "EUR",
-                "0V6.SG": "EUR",
-                "Y5C.SG": "EUR",
-                "XDWT.DE": "EUR",
-                "1YD.SG": "EUR",
-                "NVD.SG": "EUR",
-                "ABEA.SG": "EUR",
-                "FB2A.SG": "EUR",
-                "MLB1.SG": "EUR",
-                "AMZ.SG": "EUR",
-            },
-        )
-        self.assertTrue(all(asset.currency == "EUR" for asset in PORTFOLIO))
-        self.assertEqual(
-            set(PORTFOLIO_TICKER_CURRENCIES),
-            {
-                "NVD.SG",
-                "ABEA.SG",
-                "FB2A.SG",
-                "AMZ.SG",
-                "EUNL.DE",
-                "ASME.SG",
-                "NKE.SG",
-                "NVO",
-                "MLB1.SG",
-                "LYOR.DE",
-                "Y5C.SG",
-                "1YD.SG",
-                "0V6.SG",
-                "XDWT.DE",
-            },
-        )
-
-    def test_portfolio_positions_match_transactions_through_today(self):
-        portfolio_by_ticker = {asset.ticker: asset for asset in PORTFOLIO}
-
-        world_etf = portfolio_by_ticker["EUNL.DE"]
-        google = portfolio_by_ticker["ABEA.SG"]
-        amazon = portfolio_by_ticker["AMZ.SG"]
-
-        self.assertEqual(world_etf.shares, 4.100614)
-        self.assertAlmostEqual(world_etf.investment_eur, 523.52)
-        self.assertEqual(google.shares, 0.357767)
-        self.assertEqual(google.investment_eur, 102.00)
-        self.assertEqual(amazon.shares, 0.187863)
-        self.assertEqual(amazon.investment_eur, 42.49)
 
     @patch("daily_report.feedparser.parse")
     @patch("daily_report.requests.get")
@@ -7427,14 +7141,11 @@ class SentimentTests(unittest.TestCase):
         widget_source = widget_script.read_text(encoding="utf-8")
         for field_name in (
             "portfolio.totals",
-            "current_value_eur",
-            "daily_change_eur",
             'returns_pct["1D"]',
             'returns_pct["MAX"]',
             "portfolio.positions",
             "quote_is_stale",
             "day_delta_pct",
-            "current_price_eur",
             "analysis.action_signal",
             "analysis.telegram_summary",
             "quant_summary.atr_crossed",
@@ -7447,6 +7158,9 @@ class SentimentTests(unittest.TestCase):
         ):
             with self.subTest(widget_field=field_name):
                 self.assertIn(field_name, widget_source)
+        for field_name in ("current_value_eur", "daily_change_eur", "current_price_eur"):
+            with self.subTest(private_widget_field=field_name):
+                self.assertNotIn(field_name, widget_source)
         self.assertIn("returns_pct", payload["portfolio"]["totals"])
         self.assertIn("1D", payload["portfolio"]["totals"]["returns_pct"])
         self.assertIn("MAX", payload["portfolio"]["totals"]["returns_pct"])
@@ -7604,6 +7318,237 @@ class SentimentTests(unittest.TestCase):
             self.assertIn("Technology", item["valuation_interpretation"])
         json.dumps(payload, ensure_ascii=False, allow_nan=False)
 
+    def test_public_market_data_preserves_watchlist_prices_and_hides_amounts(self):
+        private_data = {
+            "schema_version": 1,
+            "watchlist": [
+                {
+                    "ticker": "EX",
+                    "current_price_eur": 37.25,
+                    "daily_change_abs_eur": 0.75,
+                }
+            ],
+            "portfolio": {
+                "positions": [
+                    {
+                        "ticker": "EX",
+                        "name": "Example",
+                        "shares": 2.5,
+                        "investment_eur": 80.0,
+                        "current_price_eur": 42.0,
+                        "current_value_eur": 105.0,
+                        "weight_pct": 100.0,
+                        "returns_pct": {"1D": 1.5},
+                        "price_date": "2026-01-02",
+                    }
+                ],
+                "totals": {
+                    "investment_base_eur": 80.0,
+                    "current_value_eur": 105.0,
+                    "total_return_pct": 31.25,
+                    "returns_pct": {"MAX": 31.25},
+                },
+            },
+            "charts": {
+                "watchlist": [{"ticker": "EX", "price": 37.25, "value": 42.0}],
+                "portfolio": [
+                    {
+                        "ticker": "EX",
+                        "name": "Example",
+                        "weight_pct": 100.0,
+                        "change_pct": 1.5,
+                        "current_value_eur": 105.0,
+                    }
+                ],
+                "portfolio_history_series": [{"value": 105.0}],
+            },
+            "portfolio_activity": [{"amount_eur": 80.0}],
+            "macro_indicators": {
+                "vix": {"price": 18.5, "change_pct": 2.1}
+            },
+        }
+
+        public_data = public_market_data(private_data, "encrypted-snapshot")
+
+        self.assertEqual(public_data["watchlist"][0]["current_price_eur"], 37.25)
+        self.assertEqual(public_data["charts"]["watchlist"][0]["price"], 37.25)
+        self.assertEqual(
+            public_data["macro_indicators"]["vix"]["price"],
+            18.5,
+        )
+        self.assertEqual(
+            public_data["portfolio"]["positions"][0]["weight_pct"],
+            100.0,
+        )
+        self.assertNotIn("shares", public_data["portfolio"]["positions"][0])
+        self.assertNotIn("current_value_eur", public_data["portfolio"]["positions"][0])
+        self.assertNotIn("current_value_eur", public_data["portfolio"]["totals"])
+        self.assertEqual(
+            public_data["charts"]["portfolio"],
+            [
+                {
+                    "ticker": "EX",
+                    "name": "Example",
+                    "weight_pct": 100.0,
+                    "change_pct": 1.5,
+                }
+            ],
+        )
+        self.assertEqual(public_data["charts"]["portfolio_history_series"], [])
+        self.assertNotIn("portfolio_activity", public_data)
+        self.assertEqual(
+            public_data["private_portfolio_encrypted"],
+            "encrypted-snapshot",
+        )
+        serialized = json.dumps(public_data, allow_nan=False)
+        self.assertNotIn("105.0", serialized)
+        self.assertNotIn("80.0", serialized)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            html_path = root / "index.html"
+            data_path = root / "market_data.json"
+            html_path.write_text(
+                '<section id="portfolio">100 %</section>'
+                '<section id="watchlist"></section>',
+                encoding="utf-8",
+            )
+            data_path.write_text(
+                json.dumps(public_data, allow_nan=False),
+                encoding="utf-8",
+            )
+            validate_public_portfolio(html_path, data_path)
+
+    def test_public_dashboard_portfolio_section_uses_percentages_only(self):
+        position = PortfolioPosition(
+            PortfolioAsset("Example", "EX", 2.5, 80.0, "EUR"),
+            prices_eur={"Hoy": 42.0},
+            current_value_eur=105.0,
+            returns_pct={"1D": 1.5},
+            max_return_pct=31.25,
+        )
+
+        html = render_dashboard([], portfolio=[position], private_view=False)
+        section_start = html.find('<section id="portfolio"')
+        section_end = html.find('<section id="watchlist"', section_start)
+        public_portfolio_html = html[section_start:section_end]
+
+        self.assertGreaterEqual(section_start, 0)
+        self.assertGreater(section_end, section_start)
+        self.assertNotIn("€", public_portfolio_html)
+        self.assertNotIn("80.00", public_portfolio_html)
+        self.assertNotIn("105.00", public_portfolio_html)
+        self.assertIn("100.00 %", public_portfolio_html)
+        self.assertIn("31.25 %", public_portfolio_html)
+
+    @patch("daily_report.enrich_reports_with_rsi14")
+    @patch(
+        "daily_report.fetch_vix_data",
+        return_value={"price": None, "change_pct": None},
+    )
+    @patch("daily_report.collect_market_events", return_value=[])
+    @patch("daily_report.collect_chart_data", return_value=DashboardCharts())
+    @patch("daily_report.analyze_portfolio")
+    @patch("daily_report.fetch_portfolio")
+    @patch("daily_report.collect_reports", return_value=[])
+    def test_generated_public_files_hide_amounts_and_encrypt_private_view(
+        self,
+        _reports_mock,
+        fetch_portfolio_mock,
+        analysis_mock,
+        _charts_mock,
+        _events_mock,
+        _vix_mock,
+        _rsi_mock,
+    ):
+        private_values = ("3.1415", "91.23", "123.45", "72.34")
+        asset = PortfolioAsset("Example", "EX", 3.1415, 91.23, "EUR")
+        position = PortfolioPosition(
+            asset,
+            prices_eur={"Hoy": 39.29, "1D": 38.5},
+            current_value_eur=123.45,
+            returns_pct={"1D": 2.05, "MAX": 35.25},
+            risk_zones=RiskZones(
+                status="crossed",
+                atr_pct=2.0,
+                review_eur=72.34,
+                review_pct=-10.0,
+                target_eur=145.0,
+                target_pct=50.0,
+                atr_days=14,
+                atr_multiplier=2.5,
+                peak_window=22,
+                reward_risk=2.0,
+            ),
+        )
+        fetch_portfolio_mock.return_value = [position]
+        analysis_mock.return_value = PortfolioAnalysis(
+            portfolio_assessment="Coste 91.23 € y 3.1415 participaciones.",
+            position_analysis=[
+                {
+                    "ticker": "EX",
+                    "name": "Example",
+                    "action": "HOLD",
+                    "reason": "Valor actual 123.45 €.",
+                }
+            ],
+            risks=["Revisar 72.34 € y 3.1415 acciones."],
+        )
+        key = Fernet.generate_key()
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            html_path = root / "index.html"
+            data_path = root / "market_data.json"
+            with (
+                patch("daily_report.PORTFOLIO", (asset,)),
+                patch(
+                    "daily_report.PORTFOLIO_ACTIVITY_FILE",
+                    root / "missing.json",
+                ),
+                patch.dict(
+                    os.environ,
+                    {"PORTFOLIO_ENCRYPTION_KEY": key.decode("ascii")},
+                ),
+                patch(
+                    "sys.argv",
+                    [
+                        "daily_report.py",
+                        "--output",
+                        str(html_path),
+                        "--data-output",
+                        str(data_path),
+                        "--no-ai",
+                    ],
+                ),
+            ):
+                self.assertEqual(main(), 0)
+
+            public_html = html_path.read_text(encoding="utf-8")
+            public_data = json.loads(data_path.read_text(encoding="utf-8"))
+            serialized_public = public_html + json.dumps(public_data)
+            encrypted = public_data["private_portfolio_encrypted"]
+            private_snapshot = json.loads(
+                Fernet(key).decrypt(encrypted.encode("ascii"))
+            )
+            validate_public_portfolio(html_path, data_path)
+
+        for value in private_values:
+            self.assertNotIn(value, serialized_public)
+        private_position = private_snapshot["market_data"]["portfolio"][
+            "positions"
+        ][0]
+        self.assertEqual(private_position["shares"], 3.1415)
+        self.assertEqual(private_position["investment_eur"], 91.23)
+        self.assertEqual(private_position["current_value_eur"], 123.45)
+        self.assertEqual(
+            private_snapshot["market_data"]["quant_summary"]["atr_crossed"][0][
+                "review_eur"
+            ],
+            72.34,
+        )
+        self.assertIn("91.23 €", private_snapshot["html"])
+        self.assertIn("€", private_snapshot["html"])
+
     def test_market_data_includes_only_today_deterministic_alerts(self):
         generated_at = datetime(2026, 10, 26, 12, 0, tzinfo=TIMEZONE)
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -7663,6 +7608,14 @@ class SentimentTests(unittest.TestCase):
             with (
                 patch("daily_report.PORTFOLIO_ACTIVITY_FILE", root / "missing.json"),
                 patch(
+                    "daily_report.PORTFOLIO",
+                    (PortfolioAsset("Example", "EX", 1, 100, "EUR"),),
+                ),
+                patch(
+                    "daily_report.encrypt_private_snapshot",
+                    return_value="encrypted-snapshot",
+                ),
+                patch(
                     "sys.argv",
                     [
                         "daily_report.py",
@@ -7710,6 +7663,14 @@ class SentimentTests(unittest.TestCase):
             html_path = root / "public" / "index.html"
             with (
                 patch("daily_report.PORTFOLIO_ACTIVITY_FILE", root / "missing.json"),
+                patch(
+                    "daily_report.PORTFOLIO",
+                    (PortfolioAsset("Example", "EX", 1, 100, "EUR"),),
+                ),
+                patch(
+                    "daily_report.encrypt_private_snapshot",
+                    return_value="encrypted-snapshot",
+                ),
                 patch(
                     "sys.argv",
                     [
@@ -7819,6 +7780,14 @@ class SentimentTests(unittest.TestCase):
             with (
                 patch("daily_report.GEMINI_CACHE_FILE", cache_path),
                 patch("daily_report.PORTFOLIO_ACTIVITY_FILE", root / "missing.json"),
+                patch(
+                    "daily_report.PORTFOLIO",
+                    (PortfolioAsset("Example", "EX", 1, 100, "EUR"),),
+                ),
+                patch(
+                    "daily_report.encrypt_private_snapshot",
+                    return_value="encrypted-snapshot",
+                ),
                 patch.dict("os.environ", {"AI_ENABLED": "false"}),
                 patch(
                     "sys.argv",

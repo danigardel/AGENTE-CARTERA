@@ -14,9 +14,10 @@ from urllib.parse import urlparse
 from xml.etree import ElementTree
 
 import requests
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request as GoogleAuthRequest
@@ -27,7 +28,8 @@ from pydantic import BaseModel, ConfigDict, Field
 DEFAULT_MARKET_DATA_URL = (
     "https://danigardel.github.io/AGENTE-CARTERA/market_data.json"
 )
-MAX_MARKET_DATA_BYTES = 5 * 1024 * 1024
+MAX_MARKET_DATA_BYTES = 20 * 1024 * 1024
+MAX_PRIVATE_HTML_BYTES = 16 * 1024 * 1024
 MAX_HISTORY_MESSAGES = 12
 MAX_MESSAGE_CHARS = 4000
 MAX_LIVE_NEWS_BYTES = 512 * 1024
@@ -177,6 +179,36 @@ def load_market_data() -> dict[str, Any]:
     ):
         raise ValueError("market_data.json no contiene la cartera esperada.")
     return data
+
+
+def load_private_snapshot() -> dict[str, Any]:
+    market_data = load_market_data()
+    encrypted = market_data.get("private_portfolio_encrypted")
+    key = os.getenv("PORTFOLIO_ENCRYPTION_KEY", "").strip()
+    if not isinstance(encrypted, str) or not encrypted or not key:
+        raise ValueError("La vista privada aún no está configurada.")
+    try:
+        payload = Fernet(key.encode("ascii")).decrypt(encrypted.encode("ascii"))
+        snapshot = json.loads(payload)
+    except (UnicodeEncodeError, InvalidToken, ValueError, json.JSONDecodeError) as error:
+        raise ValueError("No se pudo descifrar la instantánea privada.") from error
+    if (
+        not isinstance(snapshot, dict)
+        or not isinstance(snapshot.get("html"), str)
+        or len(snapshot["html"].encode("utf-8")) > MAX_PRIVATE_HTML_BYTES
+        or not isinstance(snapshot.get("market_data"), dict)
+        or snapshot["market_data"].get("schema_version") != 1
+    ):
+        raise ValueError("La instantánea privada no tiene un esquema compatible.")
+    private_data = snapshot["market_data"]
+    portfolio = private_data.get("portfolio")
+    if (
+        not isinstance(portfolio, dict)
+        or not isinstance(portfolio.get("totals"), dict)
+        or not isinstance(portfolio.get("positions"), list)
+    ):
+        raise ValueError("La instantánea privada no contiene la cartera esperada.")
+    return snapshot
 
 
 def _json_text(value: Any) -> str:
@@ -672,6 +704,32 @@ def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/portfolio/dashboard", response_class=HTMLResponse)
+async def private_portfolio_dashboard(
+    _: Annotated[str, Depends(verify_user)],
+) -> HTMLResponse:
+    try:
+        snapshot = await asyncio.to_thread(load_private_snapshot)
+    except (requests.RequestException, ValueError) as error:
+        logger.error(
+            "No se pudo cargar la vista privada (%s).",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo cargar la vista privada. Inténtalo más tarde.",
+        ) from error
+    return HTMLResponse(
+        snapshot["html"],
+        headers={
+            "Cache-Control": "private, no-store, max-age=0",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
 @app.post("/chat")
 async def chat(
     request: ChatRequest,
@@ -690,7 +748,7 @@ async def chat(
         )
 
     try:
-        market_data = await asyncio.to_thread(load_market_data)
+        snapshot = await asyncio.to_thread(load_private_snapshot)
     except (requests.RequestException, ValueError) as error:
         logger.error(
             "No se pudieron cargar datos publicados (%s).",
@@ -701,7 +759,7 @@ async def chat(
             detail="No se pudieron cargar los datos actuales del dashboard. Inténtalo más tarde.",
         ) from error
 
-    config = _sdk_config(market_data)
+    config = _sdk_config(snapshot["market_data"])
     prompt = _build_prompt(request.messages)
 
     async def stream_response():

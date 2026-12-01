@@ -37,13 +37,29 @@ jobs:
           data_ref="$(git ls-remote --heads origin refs/heads/data)"
           if [ -n "$data_ref" ]; then
             git fetch --no-tags origin refs/heads/data:refs/remotes/origin/data
-            for file in agent_state.json gemini_cache.json ai_provider_state.json; do
+            for file in agent_state.json ai_provider_state.json; do
               if git cat-file -e "refs/remotes/origin/data:$file" 2>/dev/null; then
                 git show "refs/remotes/origin/data:$file" > "$file"
               fi
             done
           else
             echo "::notice::La rama data se creará al guardar el primer estado."
+          fi
+
+      - name: Restore encrypted AI cache
+        env:
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
+        shell: bash
+        run: |
+          test -n "$PORTFOLIO_ENCRYPTION_KEY" || {
+            echo "::error::Falta el secreto PORTFOLIO_ENCRYPTION_KEY."
+            exit 1
+          }
+          cache_ref="refs/remotes/origin/data:gemini_cache.json.enc"
+          if git cat-file -e "$cache_ref" 2>/dev/null; then
+            git show "$cache_ref" > gemini_cache.json.enc
+            python scripts/protect_private_cache.py decrypt \
+              gemini_cache.json.enc gemini_cache.json
           fi
 
       - name: Run event agent
@@ -61,9 +77,20 @@ jobs:
           TELEGRAM_ALERTS_BOT_TOKEN: ${{ secrets.TELEGRAM_ALERTS_BOT_TOKEN }}
           TELEGRAM_ALERTS_CHAT_ID: ${{ secrets.TELEGRAM_ALERTS_CHAT_ID }}
           INVESTOR_PROFILE: ${{ vars.INVESTOR_PROFILE }}
+          PORTFOLIO_PRIVATE_DATA_JSON: ${{ secrets.PORTFOLIO_PRIVATE_DATA_JSON }}
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
           AI_PROVIDER_STATE_PATH: ai_provider_state.json
           AGENT_STATE_PATH: agent_state.json
         run: python agent.py
+
+      - name: Encrypt AI cache for persistence
+        env:
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
+        run: |
+          if [ -f gemini_cache.json ]; then
+            python scripts/protect_private_cache.py encrypt \
+              gemini_cache.json gemini_cache.json.enc
+          fi
 
       - name: Persist agent state on data branch
         shell: bash
@@ -82,7 +109,11 @@ jobs:
             git -C "$state_repo" remote add origin "$remote"
           fi
 
-          for file in agent_state.json gemini_cache.json ai_provider_state.json; do
+          if git -C "$state_repo" ls-files --error-unmatch -- gemini_cache.json >/dev/null 2>&1; then
+            git -C "$state_repo" rm --quiet -- gemini_cache.json
+          fi
+
+          for file in agent_state.json gemini_cache.json.enc ai_provider_state.json; do
             if [ -f "$file" ]; then
               cp "$file" "$state_repo/$file"
               git -C "$state_repo" add -f -- "$file"

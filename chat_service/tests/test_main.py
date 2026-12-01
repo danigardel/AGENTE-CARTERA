@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+from cryptography.fernet import Fernet
 
 from chat_service import main
 
@@ -88,6 +89,7 @@ class ChatServiceTests(unittest.TestCase):
                 "CHAT_GOOGLE_CLIENT_ID": "test-client-id",
                 "CHAT_ALLOWED_EMAIL": "owner@example.com",
                 "GEMINI_API_KEY": "test-api-key",
+                "PORTFOLIO_ENCRYPTION_KEY": Fernet.generate_key().decode("ascii"),
             },
         )
         self.environment.start()
@@ -109,7 +111,7 @@ class ChatServiceTests(unittest.TestCase):
             )
             with patch.object(
                 main,
-                "load_market_data",
+                "load_private_snapshot",
                 side_effect=ValueError("test data failure"),
             ):
                 authorized = self.client.post(
@@ -196,6 +198,74 @@ class ChatServiceTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "esquema compatible"):
                 main.load_market_data()
+
+    def test_private_snapshot_requires_and_decrypts_the_encrypted_payload(self):
+        key = Fernet.generate_key()
+        snapshot = {
+            "html": "<!doctype html><html>Valores privados</html>",
+            "market_data": sample_market_data(),
+        }
+        encrypted = Fernet(key).encrypt(
+            json.dumps(snapshot).encode("utf-8")
+        ).decode("ascii")
+        public_data = {
+            **sample_market_data(),
+            "private_portfolio_encrypted": encrypted,
+        }
+        with (
+            patch.object(main, "load_market_data", return_value=public_data),
+            patch.dict(
+                os.environ,
+                {"PORTFOLIO_ENCRYPTION_KEY": key.decode("ascii")},
+            ),
+        ):
+            self.assertEqual(main.load_private_snapshot(), snapshot)
+
+        with (
+            patch.object(
+                main,
+                "load_market_data",
+                return_value={
+                    **sample_market_data(),
+                    "private_portfolio_encrypted": "not-a-valid-token",
+                },
+            ),
+            patch.dict(
+                os.environ,
+                {"PORTFOLIO_ENCRYPTION_KEY": key.decode("ascii")},
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "descifrar"):
+                main.load_private_snapshot()
+
+    def test_private_dashboard_requires_auth_and_disables_caching(self):
+        html = "<!doctype html><html>Vista privada</html>"
+        with (
+            patch.object(
+                main,
+                "load_private_snapshot",
+                return_value={"html": html, "market_data": sample_market_data()},
+            ),
+            patch.object(
+                main.id_token,
+                "verify_oauth2_token",
+                return_value={
+                    "email": "owner@example.com",
+                    "email_verified": True,
+                },
+            ),
+        ):
+            unauthorized = self.client.get("/portfolio/dashboard")
+            authorized = self.client.get(
+                "/portfolio/dashboard",
+                headers={"Authorization": "Bearer valid-token"},
+            )
+
+        self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(authorized.status_code, 200)
+        self.assertEqual(authorized.text, html)
+        self.assertIn("no-store", authorized.headers["cache-control"])
+        self.assertEqual(authorized.headers["referrer-policy"], "no-referrer")
 
     def test_tools_are_read_only_scoped_and_lookup_is_exact(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": "test-api-key"}):
@@ -380,7 +450,14 @@ class ChatServiceTests(unittest.TestCase):
                 return await super().chat(prompt)
 
         with (
-            patch.object(main, "load_market_data", return_value=sample_market_data()),
+            patch.object(
+                main,
+                "load_private_snapshot",
+                return_value={
+                    "html": "<!doctype html>",
+                    "market_data": sample_market_data(),
+                },
+            ),
             patch("google.antigravity.Agent", RecordingAgent),
             patch.object(
                 main.id_token,

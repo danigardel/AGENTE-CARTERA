@@ -45,13 +45,39 @@ jobs:
           data_ref="$(git ls-remote --heads origin refs/heads/data)"
           if [ -n "$data_ref" ]; then
             git fetch --no-tags origin refs/heads/data:refs/remotes/origin/data
-            for file in gemini_cache.json agent_state.json; do
+            for file in agent_state.json; do
               if git cat-file -e "refs/remotes/origin/data:$file" 2>/dev/null; then
                 git show "refs/remotes/origin/data:$file" > "$file"
               fi
             done
           else
             echo "::warning::La rama data aún no contiene estado del agente."
+          fi
+
+      - name: Check private portfolio configuration
+        env:
+          PORTFOLIO_PRIVATE_DATA_JSON: ${{ secrets.PORTFOLIO_PRIVATE_DATA_JSON }}
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
+        run: |
+          test -n "$PORTFOLIO_PRIVATE_DATA_JSON" || {
+            echo "::error::Falta el secreto PORTFOLIO_PRIVATE_DATA_JSON."
+            exit 1
+          }
+          test -n "$PORTFOLIO_ENCRYPTION_KEY" || {
+            echo "::error::Falta el secreto PORTFOLIO_ENCRYPTION_KEY."
+            exit 1
+          }
+
+      - name: Restore encrypted AI cache
+        env:
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
+        shell: bash
+        run: |
+          cache_ref="refs/remotes/origin/data:gemini_cache.json.enc"
+          if git cat-file -e "$cache_ref" 2>/dev/null; then
+            git show "$cache_ref" > gemini_cache.json.enc
+            python scripts/protect_private_cache.py decrypt \
+              gemini_cache.json.enc gemini_cache.json
           fi
 
       - name: Generate dashboard without AI
@@ -62,9 +88,14 @@ jobs:
           CHAT_API_URL: ${{ vars.CHAT_API_URL }}
           CHAT_GOOGLE_CLIENT_ID: ${{ vars.CHAT_GOOGLE_CLIENT_ID }}
           LIVE_QUOTES_API_URL: ${{ vars.LIVE_QUOTES_API_URL }}
+          PORTFOLIO_PRIVATE_DATA_JSON: ${{ secrets.PORTFOLIO_PRIVATE_DATA_JSON }}
+          PORTFOLIO_ENCRYPTION_KEY: ${{ secrets.PORTFOLIO_ENCRYPTION_KEY }}
         run: |
           mkdir -p public
           python daily_report.py --no-ai --output public/index.html --data-output public/market_data.json
+
+      - name: Validate public portfolio privacy
+        run: python scripts/validate_public_portfolio.py public/index.html public/market_data.json
 
       - name: Verify Pages output
         run: |
