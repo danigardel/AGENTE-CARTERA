@@ -422,6 +422,58 @@ class AutonomousAgentTests(unittest.TestCase):
         self.assertIn("· Trampa de Valor (Falsamente barata. (Evitar))", text)
         self.assertEqual(text.count("Trampa de Valor"), 1)
 
+    @patch("agent.analyze_portfolio")
+    @patch(
+        "agent.collect_chart_data",
+        return_value=SimpleNamespace(
+            risk_metrics={},
+            portfolio_calendar_returns={},
+        ),
+    )
+    @patch("agent.fetch_portfolio", return_value=[])
+    @patch("agent.collect_reports", return_value=[])
+    @patch("agent.portfolio_assets_from_transactions")
+    @patch("agent.portfolio_transactions_from_activity", return_value=[])
+    @patch("agent.load_portfolio_activity", return_value=[])
+    def test_run_agent_initializes_assets_with_private_activity(
+        self,
+        activity_mock,
+        transactions_mock,
+        assets_mock,
+        reports_mock,
+        portfolio_mock,
+        chart_mock,
+        analysis_mock,
+    ):
+        expected_asset = PortfolioAsset("Example", "PRIVATE", 1, 100, "EUR")
+        assets_mock.return_value = (expected_asset,)
+
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            activity_path = root / "missing.json"
+            with (
+                patch("agent.PORTFOLIO_ACTIVITY_FILE", activity_path),
+                patch("agent.PORTFOLIO", ()),
+                patch(
+                    "agent.PORTFOLIO_PRIVATE_INPUTS",
+                    {"portfolio": [], "activity": [{"ticker": "PRIVATE"}]},
+                ),
+                patch.dict(
+                    "os.environ",
+                    {"PORTFOLIO_TRANSACTIONS_CSV": ""},
+                    clear=False,
+                ),
+            ):
+                run_agent(
+                    now=self.now,
+                    state_path=root / "agent_state.json",
+                )
+
+        activity_mock.assert_called_once_with(activity_path)
+        transactions_mock.assert_called_once_with(activity_mock.return_value)
+        assets_mock.assert_called_once_with(transactions_mock.return_value)
+        portfolio_mock.assert_called_once_with((expected_asset,))
+
     @patch("agent.collect_chart_data", return_value=SimpleNamespace(
         risk_metrics={"annualized_volatility_pct": 12.3},
         portfolio_calendar_returns={},

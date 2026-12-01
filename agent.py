@@ -798,6 +798,7 @@ def run_agent(
         raise ValueError(
             "Usa PORTFOLIO_TRANSACTIONS_CSV o portfolio_activity.json, no ambos."
         )
+    assets = PORTFOLIO
     if transaction_path:
         transactions = load_portfolio_transactions(Path(transaction_path))
         assets = portfolio_assets_from_transactions(transactions)
@@ -808,7 +809,6 @@ def run_agent(
             assets = portfolio_assets_from_transactions(transactions)
     else:
         transactions = []
-        assets = PORTFOLIO
     portfolio = fetch_portfolio(assets)
     enrich_reports_with_rsi14(reports)
     state = load_agent_state(state_path, local_date)
