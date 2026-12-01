@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from cryptography.fernet import Fernet
 
 from chat_service import main
+from fernet_encryption import encrypt_fernet_without_secret_prefixes
 
 
 class FakeAgent:
@@ -205,8 +206,9 @@ class ChatServiceTests(unittest.TestCase):
             "html": "<!doctype html><html>Valores privados</html>",
             "market_data": sample_market_data(),
         }
-        encrypted = Fernet(key).encrypt(
-            json.dumps(snapshot).encode("utf-8")
+        encrypted = encrypt_fernet_without_secret_prefixes(
+            Fernet(key),
+            json.dumps(snapshot).encode("utf-8"),
         ).decode("ascii")
         public_data = {
             **sample_market_data(),

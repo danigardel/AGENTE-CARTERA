@@ -6,6 +6,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from fernet_encryption import contains_secret_scanner_prefix
+
 
 PRIVATE_KEY_PARTS = (
     "amount",
@@ -60,8 +66,14 @@ def validate(html_path: Path, data_path: Path) -> None:
         raise ValueError("El JSON público no tiene un esquema compatible.")
     if "portfolio_activity" in data:
         raise ValueError("El JSON público contiene el historial de movimientos.")
-    if not isinstance(data.get("private_portfolio_encrypted"), str):
+    encrypted_snapshot = data.get("private_portfolio_encrypted")
+    if not isinstance(encrypted_snapshot, str):
         raise ValueError("Falta la instantánea privada cifrada.")
+    if contains_secret_scanner_prefix(encrypted_snapshot):
+        raise ValueError(
+            "La instantánea privada cifrada contiene un patrón de detector "
+            "de secretos."
+        )
     _assert_public_tree(data.get("portfolio"))
     _assert_public_tree(data.get("charts", {}).get("portfolio", []))
 

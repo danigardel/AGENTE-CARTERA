@@ -8,6 +8,12 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
 
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from fernet_encryption import encrypt_fernet_without_secret_prefixes
+
 
 def _cipher() -> Fernet:
     key = os.getenv("PORTFOLIO_ENCRYPTION_KEY", "").strip()
@@ -24,7 +30,9 @@ def protect_cache(action: str, source: Path, destination: Path) -> None:
     cipher = _cipher()
     if action == "encrypt":
         json.loads(content)
-        destination.write_bytes(cipher.encrypt(content))
+        destination.write_bytes(
+            encrypt_fernet_without_secret_prefixes(cipher, content)
+        )
         return
     try:
         plaintext = cipher.decrypt(content)

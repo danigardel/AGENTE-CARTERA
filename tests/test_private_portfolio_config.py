@@ -3,14 +3,54 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from fernet_encryption import encrypt_fernet_without_secret_prefixes
 from scripts.export_private_portfolio_config import export_private_config
 from scripts.protect_private_cache import protect_cache
+from scripts.validate_public_portfolio import validate
 from cryptography.fernet import Fernet
 
 
 class PrivatePortfolioConfigTests(unittest.TestCase):
+    def test_fernet_encryption_retries_scanner_prefix_collisions(self):
+        fernet = Mock()
+        fernet.encrypt.side_effect = [
+            b"token-AKLT-false-positive",
+            b"token-clean",
+        ]
+
+        encrypted = encrypt_fernet_without_secret_prefixes(fernet, b"private")
+
+        self.assertEqual(encrypted, b"token-clean")
+        self.assertEqual(fernet.encrypt.call_count, 2)
+        fernet.encrypt.assert_called_with(b"private")
+
+    def test_public_validator_rejects_scanner_prefix_in_private_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            html_path = root / "index.html"
+            data_path = root / "market_data.json"
+            html_path.write_text(
+                '<section id="portfolio"></section>'
+                '<section id="watchlist"></section>',
+                encoding="utf-8",
+            )
+            data_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "private_portfolio_encrypted": "token-AKLT-collision",
+                        "portfolio": {},
+                        "charts": {"portfolio": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with self.assertRaisesRegex(ValueError, "detector de secretos"):
+                validate(html_path, data_path)
+
     def test_exports_portfolio_data_locally_without_external_calls(self):
         activity = [
             {

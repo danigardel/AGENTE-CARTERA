@@ -32,6 +32,7 @@ import yfinance as yf
 from cryptography.fernet import Fernet
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
+from fernet_encryption import encrypt_fernet_without_secret_prefixes
 from ai_providers import (
     AIProviderConfig,
     InvalidProviderResponse,
@@ -10585,7 +10586,7 @@ def encrypt_private_snapshot(
         ).encode("utf-8")
     except (UnicodeEncodeError, TypeError, ValueError) as error:
         raise ValueError("No se pudo preparar la instantánea privada.") from error
-    return cipher.encrypt(payload).decode("ascii")
+    return encrypt_fernet_without_secret_prefixes(cipher, payload).decode("ascii")
 
 
 def collect_market_events(
