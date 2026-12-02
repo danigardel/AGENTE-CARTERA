@@ -1,1 +1,1 @@
-{"gemini:gemini-4-hydrogen": {"failures": 4}, "gemini:gemini-3.8-flash": {"failures": 4}, "gemini:gemini-3.7-flash": {"failures": 4}}
+{"gemini:gemini-4-hydrogen": {"failures": 5, "opened_until": "2026-12-02T11:40:16.397486+00:00"}, "gemini:gemini-3.8-flash": {"failures": 5, "opened_until": "2026-12-02T11:40:27.315751+00:00"}, "gemini:gemini-3.7-flash": {"failures": 5, "opened_until": "2026-12-02T11:40:38.467770+00:00"}}
