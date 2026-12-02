@@ -10669,16 +10669,33 @@ def _public_portfolio_section(
         weight_text = f"{weight:.2f} %" if weight is not None else "—"
         max_return = _finite_float(position.max_return_pct)
         rows.append(
-            "<tr>"
-            f'<th scope="row">{_esc(position.asset.name)} '
-            f'<span class="portfolio-asset-ticker">{_esc(position.asset.ticker)}</span></th>'
-            f"<td>{weight_text}</td>"
-            f"<td>{format_percent(position.returns_pct.get('1D'))}</td>"
-            f"<td>{format_percent(position.returns_pct.get('1W'))}</td>"
-            f"<td>{format_percent(position.returns_pct.get('1M'))}</td>"
-            f"<td>{format_percent(position.returns_pct.get('6M'))}</td>"
-            f"<td>{format_percent(position.returns_pct.get('1Y'))}</td>"
-            f"<td>{format_percent(max_return)}</td>"
+            f'<tr data-ticker="{_esc(position.asset.ticker)}">'
+            '<th scope="row" data-label="Activo"><div class="portfolio-asset-line">'
+            '<div class="portfolio-asset-main"><div class="portfolio-asset-identity">'
+            f'<span class="portfolio-asset-name">{_esc(position.asset.name)}</span>'
+            f'<span class="portfolio-asset-ticker">{_esc(position.asset.ticker)}</span>'
+            '</div></div><div class="portfolio-asset-actions">'
+            '<div class="portfolio-asset-action portfolio-risk-action">'
+            f'<button type="button" class="portfolio-risk-trigger" disabled '
+            f'title="Inicia sesión para ver los niveles de riesgo de {_esc(position.asset.name)}" '
+            f'aria-label="Niveles de riesgo disponibles tras iniciar sesión">'
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<path d="M12 3 19 6v5c0 4.7-2.9 8-7 10-4.1-2-7-5.3-7-10V6l7-3Z"/>'
+            '<path d="m9 12 2 2 4-4"/></svg></button></div>'
+            '<div class="portfolio-asset-action portfolio-technical-action">'
+            f'<button type="button" class="portfolio-technical-trigger" disabled '
+            f'title="Inicia sesión para ver los movimientos de {_esc(position.asset.name)}" '
+            f'aria-label="Movimientos disponibles tras iniciar sesión">'
+            '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
+            '<path d="M6 3.75h8l4 4v12.5H6z"/><path d="M14 3.75v4h4M9 12h6M9 15h6"/>'
+            '</svg></button></div></div></div></th>'
+            f'<td data-label="Peso">{weight_text}</td>'
+            f'<td data-label="1D">{format_percent(position.returns_pct.get("1D"))}</td>'
+            f'<td data-label="1W">{format_percent(position.returns_pct.get("1W"))}</td>'
+            f'<td data-label="1M">{format_percent(position.returns_pct.get("1M"))}</td>'
+            f'<td data-label="6M">{format_percent(position.returns_pct.get("6M"))}</td>'
+            f'<td data-label="1Y">{format_percent(position.returns_pct.get("1Y"))}</td>'
+            f'<td data-label="MAX">{format_percent(max_return)}</td>'
             "</tr>"
         )
     total_invested = sum(position.asset.investment_eur for position in portfolio)
@@ -13697,6 +13714,8 @@ def render_dashboard(
 
     def portfolio_rotation_badge(position: PortfolioPosition) -> str:
         signal = portfolio_rotation_signals[position.asset.ticker]
+        if not signal["eligible"]:
+            return ""
         annual_return = signal["calendar_year_return_pct"]
         sma_distance = signal["pct_vs_sma200"]
         year = signal["calendar_year"]
@@ -13725,7 +13744,8 @@ def render_dashboard(
         partial = signal["partial_triggered"]
         thesis = signal["thesis_triggered"]
         partial_badge = (
-            '<span class="portfolio-rotation-badge" data-partial-sale-badge'
+            '<span class="portfolio-rotation-badge portfolio-sell-badge is-partial"'
+            ' data-partial-sale-badge'
             f' aria-label="Venta parcial informativa del 30 al 50 %: '
             f'{_esc(", ".join(signal["partial_reasons"]))}.">'
             "Venta parcial 30-50 % a revisar</span>"
@@ -13733,7 +13753,8 @@ def render_dashboard(
             else ""
         )
         thesis_badge = (
-            '<span class="portfolio-rotation-badge" data-thesis-sale-badge'
+            '<span class="portfolio-rotation-badge portfolio-sell-badge is-thesis"'
+            ' data-thesis-sale-badge'
             ' aria-label="Deterioro de tesis detectado por métricas deterministas;'
             ' posible venta total tras revisión.">'
             "Deterioro de tesis: venta total a revisar</span>"
@@ -13742,7 +13763,7 @@ def render_dashboard(
         )
         if signal["core_position"]:
             return (
-                '<span class="portfolio-rotation-badge" '
+                '<span class="portfolio-rotation-badge portfolio-sell-badge is-core" '
                 'aria-label="Posición core: no se propone venta por máximos históricos">'
                 "Posición core protegida</span>"
             )
@@ -13778,6 +13799,33 @@ def render_dashboard(
             )
         )
 
+    def portfolio_asset_cell(position: PortfolioPosition) -> str:
+        metadata = (
+            portfolio_rotation_badge(position)
+            + portfolio_sell_badges(position)
+            + _floor_status_html(_floor_status_for_position(floor_statuses, position))
+        )
+        metadata_html = (
+            f'<div class="portfolio-asset-metadata">{metadata}</div>'
+            if metadata
+            else ""
+        )
+        return (
+            '<div class="portfolio-asset-line">'
+            '<div class="portfolio-asset-main">'
+            '<div class="portfolio-asset-identity">'
+            f'<span class="portfolio-asset-name">{_esc(position.asset.name)}</span>'
+            f'<span class="portfolio-asset-ticker">{_esc(position.asset.ticker)}</span>'
+            '</div>'
+            f'{metadata_html}</div>'
+            '<div class="portfolio-asset-actions">'
+            f'<div class="portfolio-asset-action portfolio-risk-action">'
+            f'{portfolio_risk_popover(position)}</div>'
+            f'<div class="portfolio-asset-action portfolio-technical-action">'
+            f'{portfolio_technical_popover(position)}</div>'
+            '</div></div>'
+        )
+
     portfolio_rows = "".join(
         f'<tr data-ticker="{_esc(position.asset.ticker)}" '
         f'data-quantity="{_num_attr(position.asset.shares)}" '
@@ -13789,14 +13837,7 @@ def render_dashboard(
         f'data-risk-secondary-level="{_num_attr(position.risk_zones.review_eur if position.risk_zones else None)}" '
         f'data-risk-atr-multiplier="{ATR_MULTIPLIER}" '
         f'data-risk-reward-ratio="{REWARD_RISK_RATIO}">'
-        f'<th scope="row" data-label="Activo"><div class="portfolio-asset-line">'
-        f'<span>{_esc(position.asset.name)}'
-        f'<span class="portfolio-asset-ticker">{_esc(position.asset.ticker)}</span></span>'
-        f'{portfolio_rotation_badge(position)}'
-        f'{portfolio_sell_badges(position)}'
-        f'{_floor_status_html(_floor_status_for_position(floor_statuses, position))}'
-        f'{portfolio_risk_popover(position)}'
-        f'{portfolio_technical_popover(position)}</div></th>'
+        f'<th scope="row" data-label="Activo">{portfolio_asset_cell(position)}</th>'
         f'<td data-label="Posición">{_format_number(position.asset.shares, 6)}</td>'
         f'<td data-label="Inversión base">'
         f"{_portfolio_cell(position.asset.investment_eur, ' €')}</td>"
@@ -14123,21 +14164,33 @@ def render_dashboard(
     .portfolio-total {{ color: var(--text-secondary); font-size: 13px; margin: 0 0 12px; font-variant-numeric: tabular-nums; }}
     .portfolio-table-wrap {{ overflow-x: auto; }}
     table {{ font-variant-numeric: tabular-nums; }}
-    .portfolio-table {{ border-collapse: collapse; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }}
+    .portfolio-table {{ border-collapse: collapse; table-layout: fixed; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }}
     .portfolio-table th, .portfolio-table td {{ border-bottom: 1px solid var(--border-subtle); padding: 9px 10px; text-align: right; }}
     .portfolio-table thead th {{ color: var(--text-secondary); font-size: 10px; line-height: 1.35; position: sticky; top: 0; background: var(--surface); }}
     .portfolio-table th:first-child, .portfolio-table td:first-child {{ text-align: left; }}
+    .portfolio-table thead th:first-child {{ width: 34%; }}
+    .portfolio-table th:not(:first-child), .portfolio-table td:not(:first-child) {{
+      font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }}
+    .portfolio-table tbody tr:hover {{ background: var(--surface-hover); }}
     .portfolio-table tbody th {{ font-weight: 650; }}
     .portfolio-table [hidden] {{ display: none; }}
-    .portfolio-table tbody th > .portfolio-asset-line > span {{ display: block; }}
-    .portfolio-asset-line {{ display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }}
-    .portfolio-asset-line > span {{ color: var(--text-primary); font-size: 12px; font-weight: 650; min-width: 0; overflow-wrap: anywhere; }}
-    .portfolio-rotation-badge {{ max-width: 100%; border: 1px solid var(--border); border-radius: 999px;
-      background: var(--surface); color: var(--focus); padding: 4px 8px; font-size: 10px;
-      font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }}
+    .portfolio-asset-line {{ display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; }}
+    .portfolio-asset-main {{ display: flex; flex: 1 1 auto; flex-direction: column; gap: 6px; min-width: 0; }}
+    .portfolio-asset-identity {{ display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
+    .portfolio-asset-name {{ color: var(--text-primary); font-size: 13px; font-weight: 650; min-width: 0; overflow-wrap: anywhere; }}
+    .portfolio-asset-ticker {{ color: var(--text-secondary); font-size: 10px; font-weight: 500; overflow-wrap: anywhere; }}
+    .portfolio-asset-metadata {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; }}
+    .portfolio-rotation-badge {{ display: inline-flex; align-items: center; max-width: 100%;
+      border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--surface-raised);
+      color: var(--focus); padding: 3px 7px; font-size: 10px; font-weight: 600;
+      line-height: 1.3; overflow-wrap: anywhere; }}
     .portfolio-rotation-badge[hidden] {{ display: none; }}
-    .portfolio-asset-ticker {{ display: block; color: var(--text-secondary) !important; font-size: 10px !important; font-weight: 500 !important; }}
-    .portfolio-risk-trigger, .portfolio-technical-trigger {{ display: inline-grid; flex: 0 0 auto; place-items: center; width: 30px; height: 30px;
+    .portfolio-sell-badge.is-partial, .portfolio-sell-badge.is-thesis {{ color: var(--negative); }}
+    .portfolio-sell-badge.is-core {{ color: var(--text-secondary); }}
+    .portfolio-asset-actions {{ display: flex; flex: 0 0 auto; align-items: center; gap: 8px; }}
+    .portfolio-asset-action {{ display: flex; flex: 0 0 32px; align-items: center; justify-content: center;
+      width: 32px; height: 32px; }}
+    .portfolio-risk-trigger, .portfolio-technical-trigger {{ display: inline-grid; flex: 0 0 32px; place-items: center; width: 32px; height: 32px;
       border: 1px solid var(--border); border-radius: 8px; background: var(--surface-raised); color: var(--text-secondary); cursor: pointer; }}
     .portfolio-risk-trigger:hover, .portfolio-technical-trigger:hover {{ border-color: var(--focus); background: var(--surface-hover); }}
     .portfolio-risk-trigger:active, .portfolio-technical-trigger:active {{ background: var(--surface); }}
@@ -14365,6 +14418,9 @@ def render_dashboard(
     .valuation-diagnosis details p {{ margin: 6px 0 0; color: var(--text-secondary); font-size: 11px; line-height: 1.45; }}
     .metrics .floor-status {{ grid-column: 1 / -1; border: 1px solid var(--border); background: var(--surface-raised); border-radius: 10px; padding: 9px; min-width: 0; }}
     .floor-status summary {{ color: var(--focus); cursor: pointer; font-size: 11px; font-weight: 700; }}
+    .portfolio-asset-metadata > .floor-status {{ max-width: 100%; min-width: 0; margin: 0; }}
+    .portfolio-asset-metadata > .floor-status summary {{ border: 1px solid var(--border-subtle);
+      border-radius: 6px; background: var(--surface-raised); padding: 4px 7px; font-size: 10px; font-weight: 600; }}
     .floor-status dl {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px; margin: 8px 0; }}
     .floor-status dl div {{ border: 1px solid var(--border); border-radius: 7px; padding: 6px; }}
     .floor-status dt {{ color: var(--text-secondary); font-size: 10px; }}
@@ -14396,9 +14452,10 @@ def render_dashboard(
       .portfolio-table thead {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }}
       .portfolio-table tbody tr {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 8px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-raised); margin: 0 0 10px; padding: 8px; }}
       .portfolio-table tbody th, .portfolio-table tbody td {{ display: flex; justify-content: space-between; align-items: baseline; gap: 8px; border: 0; padding: 7px 3px; text-align: right; font-size: 11px; min-width: 0; overflow-wrap: anywhere; }}
+      .portfolio-table thead th:first-child {{ width: auto; }}
       .portfolio-table tbody th[data-label="Activo"] {{ display: block; grid-column: 1 / -1; border-bottom: 1px solid var(--border); text-align: left; font-size: 13px; }}
-      .portfolio-table tbody td::before {{ content: attr(data-label); color: var(--text-secondary); text-align: left; font-size: 10px; }}
-      .portfolio-asset-ticker {{ font-size: 9px !important; }} }}
+      .portfolio-table tbody td::before {{ content: attr(data-label); color: var(--text-secondary); text-align: left; font-size: 10px; white-space: normal; }}
+      .portfolio-asset-name {{ font-size: 12px; }} }}
     @media (max-width: 420px) {{
       .shell {{ padding: 20px 12px 32px; }}
       .summary-card, .analysis-panel {{ padding: 12px; }}

@@ -4068,7 +4068,8 @@ class SentimentTests(unittest.TestCase):
             html,
         )
         self.assertIn(
-            ".portfolio-table tbody th > .portfolio-asset-line > span { display: block; }",
+            ".portfolio-asset-main { display: flex; flex: 1 1 auto; "
+            "flex-direction: column; gap: 6px; min-width: 0; }",
             html,
         )
         self.assertNotIn(".portfolio-table tbody th span { display: block;", html)
@@ -8205,6 +8206,147 @@ class RotationMetricTests(unittest.TestCase):
         )
         self.assertFalse(no_small_sale["thesis_triggered"])
 
+
+class PortfolioTableRenderTests(unittest.TestCase):
+    def test_asset_cell_layout_and_active_badges_match_public_and_private_views(self):
+        now = datetime(2026, 11, 17, 12, 0, tzinfo=TIMEZONE)
+        positions = [
+            PortfolioPosition(
+                PortfolioAsset(name, ticker, 1, 100, "EUR"),
+                prices_eur={"Hoy": 100},
+                current_value_eur=100,
+                price_date=now.date(),
+                market_timezone=TIMEZONE.key,
+            )
+            for name, ticker in (
+                ("Example equity", "NVD.SG"),
+                ("Triggered equity", "ROT"),
+                ("Core ETF", "EUNL.DE"),
+            )
+        ]
+        reports = [
+            StockReport(
+                Company(
+                    position.asset.name,
+                    position.asset.ticker,
+                    instrument_type=(
+                        "etf" if position.asset.ticker == "EUNL.DE" else "equity"
+                    ),
+                ),
+                quote=Quote(
+                    current_price_eur=100,
+                    market_date=now.date(),
+                    market_timezone=TIMEZONE.key,
+                ),
+            )
+            for position in positions
+        ]
+
+        def rotation_signal(position, *_args):
+            eligible = position.asset.ticker != "EUNL.DE"
+            triggered = position.asset.ticker in {"ROT", "EUNL.DE"}
+            return {
+                "eligible": eligible,
+                "triggered": triggered,
+                "market_data_current": True,
+                "calendar_year": 2025,
+                "calendar_year_return_pct": 50.0,
+                "sma200_eur": 70.0,
+                "pct_vs_sma200": 42.8571,
+                "all_time_high_eur": 100.0,
+            }
+
+        def sell_signal(position, *_args):
+            active = position.asset.ticker == "ROT"
+            return {
+                "core_position": False,
+                "partial_triggered": active,
+                "thesis_triggered": active,
+                "partial_reasons": ["valoración extrema"],
+                "current_value_eur": 100.0,
+                "weight_pct": 33.3333,
+                "return_12m_pct": 120.0,
+                "sma200_eur": 70.0,
+                "all_time_high_eur": 100.0,
+                "valuation_category": "overvalued" if active else "fair",
+                "thesis_deterioration": active,
+            }
+
+        views = []
+        floor_statuses = {
+            "NVDA": {
+                "plan_floor_eur": 95.0,
+                "extreme_floor_eur": 90.0,
+                "current_price_eur": 100.0,
+                "zone": "outside",
+                "next_plan_date": None,
+                "days_to_next_plan_window": None,
+                "rsi14": None,
+                "rsi_panic": False,
+                "action": "Esperar.",
+                "criteria": "Condiciones sintéticas.",
+            }
+        }
+        with (
+            patch("daily_report.portfolio_rotation_signal", side_effect=rotation_signal),
+            patch("daily_report.portfolio_sell_signals", side_effect=sell_signal),
+        ):
+            for private_view in (False, True):
+                views.append(
+                    render_dashboard(
+                        reports,
+                        generated_at=now,
+                        portfolio=positions,
+                        chart_data=DashboardCharts(),
+                        floor_statuses=floor_statuses,
+                        private_view=private_view,
+                    )
+                )
+
+        for is_private, html in zip((False, True), views):
+            rows = {
+                ticker: html.split(f'<tr data-ticker="{ticker}"', 1)[1].split(
+                    "</tr>", 1
+                )[0]
+                for ticker in ("NVD.SG", "ROT", "EUNL.DE")
+            }
+            self.assertIn('class="portfolio-asset-main"', rows["NVD.SG"])
+            self.assertIn('class="portfolio-asset-identity"', rows["NVD.SG"])
+            self.assertIn('class="portfolio-asset-actions"', rows["NVD.SG"])
+            self.assertIn("portfolio-risk-action", rows["NVD.SG"])
+            self.assertIn("portfolio-technical-action", rows["NVD.SG"])
+            self.assertIn("portfolio-risk-trigger", rows["NVD.SG"])
+            self.assertIn("portfolio-technical-trigger", rows["NVD.SG"])
+            self.assertLess(
+                rows["NVD.SG"].index('class="portfolio-asset-main"'),
+                rows["NVD.SG"].index('class="portfolio-asset-actions"'),
+            )
+            if is_private:
+                self.assertIn('data-rotation-badge hidden', rows["NVD.SG"])
+                self.assertIn("data-rotation-badge", rows["ROT"])
+                self.assertNotIn("data-rotation-badge hidden", rows["ROT"])
+                self.assertNotIn("data-rotation-badge", rows["EUNL.DE"])
+                self.assertNotIn("Rotación a revisar", rows["EUNL.DE"])
+                self.assertNotIn("data-partial-sale-badge", rows["NVD.SG"])
+                self.assertNotIn("data-thesis-sale-badge", rows["NVD.SG"])
+                self.assertIn("data-partial-sale-badge", rows["ROT"])
+                self.assertIn("data-thesis-sale-badge", rows["ROT"])
+                self.assertIn('class="portfolio-asset-metadata"', rows["NVD.SG"])
+                self.assertIn('<details class="floor-status">', rows["NVD.SG"])
+            else:
+                self.assertNotIn('class="portfolio-asset-metadata"', rows["NVD.SG"])
+                self.assertIn("disabled", rows["NVD.SG"])
+            self.assertIn(
+                ".portfolio-table th:not(:first-child), "
+                ".portfolio-table td:not(:first-child)",
+                html,
+            )
+            self.assertIn("white-space: nowrap; text-align: right;", html)
+            self.assertIn(".portfolio-rotation-badge[hidden] { display: none; }", html)
+            self.assertIn("row.dataset.instrumentType === 'equity'", html)
+            self.assertNotIn("Boolean(pos.rotation_signal)", html)
+            self.assertIn("portfolio-private-button", html)
+            self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", html)
 
 if __name__ == "__main__":
     unittest.main()
