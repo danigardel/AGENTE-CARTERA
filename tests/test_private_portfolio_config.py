@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -17,17 +18,54 @@ from cryptography.fernet import Fernet
 
 class PrivatePortfolioConfigTests(unittest.TestCase):
     def test_fernet_encryption_retries_scanner_prefix_collisions(self):
+        rejected_tokens = (
+            b"token-sk-proj-" + b"A" * 20 + b"-collision",
+            b"token-AKLT1234567890_-ABCDEF-collision",
+        )
+        for rejected_token in rejected_tokens:
+            with self.subTest(token=rejected_token[:16]):
+                fernet = Mock()
+                fernet.encrypt.side_effect = [rejected_token, b"token-clean"]
+
+                encrypted = encrypt_fernet_without_secret_prefixes(
+                    fernet,
+                    b"private",
+                )
+
+                self.assertEqual(encrypted, b"token-clean")
+                self.assertEqual(fernet.encrypt.call_count, 2)
+                fernet.encrypt.assert_called_with(b"private")
+
+    def test_encryption_exhaustion_reports_pattern_without_token(self):
+        private_marker = "private-token-content"
         fernet = Mock()
-        fernet.encrypt.side_effect = [
-            b"token-AKLT1234567890ABCDEF-collision",
-            b"token-clean",
-        ]
+        fernet.encrypt.return_value = (
+            b"sk-proj-" + b"A" * 20 + private_marker.encode("ascii")
+        )
 
-        encrypted = encrypt_fernet_without_secret_prefixes(fernet, b"private")
+        with self.assertRaises(RuntimeError) as raised:
+            encrypt_fernet_without_secret_prefixes(
+                fernet,
+                b"private",
+                max_attempts=2,
+            )
 
-        self.assertEqual(encrypted, b"token-clean")
-        self.assertEqual(fernet.encrypt.call_count, 2)
-        fernet.encrypt.assert_called_with(b"private")
+        self.assertIn(
+            "sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}",
+            str(raised.exception),
+        )
+        self.assertNotIn(private_marker, str(raised.exception))
+
+    def test_large_real_fernet_payload_encrypts_quickly_and_round_trips(self):
+        fernet = Fernet(Fernet.generate_key())
+        payload = b'{"private_snapshot":"' + b"x" * (1024 * 1024) + b'"}'
+
+        started = time.perf_counter()
+        encrypted = encrypt_fernet_without_secret_prefixes(fernet, payload)
+        elapsed = time.perf_counter() - started
+
+        self.assertLess(elapsed, 5)
+        self.assertEqual(fernet.decrypt(encrypted), payload)
 
     def test_public_validator_rejects_scanner_pattern_in_private_token(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -59,6 +97,7 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
     def test_secret_scanner_patterns_require_key_shaped_tokens(self):
         key_shaped_tokens = (
             f"AKLT{'A' * 16}",
+            "AKLT1234567890_-ABCDEF",
             f"AKIA{'A' * 16}",
             f"AIza{'a' * 35}",
             f"ghp_{'a' * 36}",
@@ -66,15 +105,26 @@ class PrivatePortfolioConfigTests(unittest.TestCase):
             f"ghu_{'a' * 36}",
             f"ghs_{'a' * 36}",
             f"github_pat_{'a' * 20}",
-            f"sk-{'a' * 20}",
             f"sk-proj-{'a' * 20}",
+            f"sk-svcacct-{'a' * 20}",
+            f"sk-admin-{'a' * 20}",
+            f"sk-{'a' * 20}T3BlbkFJ{'b' * 20}",
             f"xoxb-{'a' * 10}",
         )
         for token in key_shaped_tokens:
             with self.subTest(token=token[:12]):
                 self.assertTrue(contains_secret_scanner_pattern(token))
 
-        for token in ("AKLT", "AKIA", "AIza", "ghp_", "github_pat_", "sk-abc", "xox"):
+        for token in (
+            "AKLT",
+            "AKIA",
+            "AIza",
+            "ghp_",
+            "github_pat_",
+            "sk-abc",
+            f"sk-{'a' * 32}",
+            "xox",
+        ):
             with self.subTest(token=token):
                 self.assertFalse(contains_secret_scanner_pattern(token))
 
