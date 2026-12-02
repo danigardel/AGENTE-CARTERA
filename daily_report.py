@@ -578,6 +578,7 @@ PORTFOLIO_TICKER_CURRENCIES = {
     "ASME.SG": "EUR",
     "NKE.SG": "EUR",
     "NVO": "EUR",
+    "MSF.SG": "EUR",
     "MLB1.SG": "EUR",
     "LYOR.DE": "EUR",
     "Y5C.SG": "EUR",

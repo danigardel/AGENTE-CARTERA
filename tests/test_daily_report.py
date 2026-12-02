@@ -2592,6 +2592,30 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(activities[1].action, "DIVIDEND")
         self.assertEqual(activities[3].action, "STOCKPERK")
 
+    def test_portfolio_activity_accepts_microsoft_eur_ticker(self):
+        rows = [
+            {
+                "date": "2026-12-02",
+                "action": "BUY",
+                "ticker": "MSF.SG",
+                "name": "Microsoft",
+                "asset_class": "STOCK",
+                "currency": "EUR",
+                "shares": 1,
+                "price_eur": 100,
+                "amount_eur": -100,
+                "fee_eur": 0,
+                "tax_eur": 0,
+            }
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            activity_path = Path(directory) / "portfolio_activity.json"
+            activity_path.write_text(json.dumps(rows), encoding="utf-8")
+
+            activities = load_portfolio_activity(activity_path)
+
+        self.assertEqual(activities[0].ticker, "MSF.SG")
+
     def test_position_activity_details_allocate_sales_fifo_and_keep_remaining_lots(self):
         activities = [
             PortfolioActivity(
