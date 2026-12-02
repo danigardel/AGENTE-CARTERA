@@ -2936,6 +2936,36 @@ class SentimentTests(unittest.TestCase):
         self.assertIn('data-basis-ytd="65.0000"', html)
         self.assertIn("row.getAttribute(`data-basis-${period.toLowerCase()}`)", html)
 
+    def test_private_portfolio_negative_euro_and_percent_returns_are_red(self):
+        position = PortfolioPosition(
+            asset=PortfolioAsset("Loss position", "LOSS", 1, 100, "EUR"),
+            current_value_eur=90,
+            returns_pct={"1D": -5},
+            max_profit_eur=-10,
+            max_return_pct=-10,
+        )
+
+        html = render_dashboard([], portfolio=[position])
+
+        self.assertIn(
+            'data-portfolio-period="1D" data-portfolio-kind="return" '
+            'class="text-bearish">-5.00%',
+            html,
+        )
+        self.assertIn(
+            'data-portfolio-period="MAX" data-portfolio-kind="profit" '
+            'class="text-bearish">-10.00 €',
+            html,
+        )
+        self.assertIn(
+            'data-portfolio-total-profit class="text-bearish">-10.00 €',
+            html,
+        )
+        self.assertIn(
+            'data-portfolio-total-return class="text-bearish">-10.00%',
+            html,
+        )
+
     def test_dashboard_shows_trailing_risk_and_marks_breached_review_level(self):
         position = PortfolioPosition(
             asset=PortfolioAsset('Example <script>alert("x")</script>', "EX", 1, 100, "EUR"),
@@ -7376,6 +7406,55 @@ class SentimentTests(unittest.TestCase):
             },
             "charts": {
                 "watchlist": [{"ticker": "EX", "price": 37.25, "value": 42.0}],
+                "portfolio_series": [
+                    {
+                        "timestamp": "2026-01-01T10:00:00+00:00",
+                        "value": 1.5,
+                        "amount_eur": 987654.32,
+                    }
+                ],
+                "portfolio_period_series": {
+                    "1W": [
+                        {
+                            "timestamp": "2026-01-01T10:00:00+00:00",
+                            "value": -2.5,
+                            "amount_eur": 987654.32,
+                        }
+                    ]
+                },
+                "benchmark_series": [
+                    {
+                        "ticker": "SP500",
+                        "name": "S&P 500",
+                        "series": [
+                            {
+                                "timestamp": "2026-01-01T10:00:00+00:00",
+                                "value": 0.75,
+                                "price_eur": 987654.32,
+                            }
+                        ],
+                        "current_value_eur": 987654.32,
+                    }
+                ],
+                "benchmark_period_series": {
+                    "1W": [
+                        {
+                            "ticker": "SP500",
+                            "name": "S&P 500",
+                            "series": [
+                                {
+                                    "timestamp": "2026-01-01T10:00:00+00:00",
+                                    "value": 1.25,
+                                    "price_eur": 987654.32,
+                                }
+                            ],
+                            "current_value_eur": 987654.32,
+                        }
+                    ]
+                },
+                "portfolio_return_series": [
+                    {"timestamp": "2026-01-01T00:00:00+00:00", "value": -4.25}
+                ],
                 "portfolio": [
                     {
                         "ticker": "EX",
@@ -7386,6 +7465,22 @@ class SentimentTests(unittest.TestCase):
                     }
                 ],
                 "portfolio_history_series": [{"value": 105.0}],
+                "portfolio_profit_series": [
+                    {"timestamp": "2026-01-01T00:00:00+00:00", "value": 987654.32}
+                ],
+                "portfolio_return_series": [
+                    {"timestamp": "2026-01-01T00:00:00+00:00", "value": -4.25}
+                ],
+                "portfolio_transaction_events": [
+                    {
+                        "timestamp": "2026-01-01T00:00:00+00:00",
+                        "ticker": "EX",
+                        "action": "BUY",
+                        "shares": 2.5,
+                        "price_eur": 42.0,
+                        "amount_eur": 105.0,
+                    }
+                ],
             },
             "portfolio_activity": [{"amount_eur": 80.0}],
             "macro_indicators": {
@@ -7420,6 +7515,54 @@ class SentimentTests(unittest.TestCase):
             ],
         )
         self.assertEqual(public_data["charts"]["portfolio_history_series"], [])
+        self.assertEqual(public_data["charts"]["portfolio_profit_series"], [])
+        self.assertEqual(
+            public_data["charts"]["portfolio_series"],
+            [{"timestamp": "2026-01-01T10:00:00+00:00", "value": 1.5}],
+        )
+        self.assertEqual(
+            public_data["charts"]["portfolio_period_series"]["1W"],
+            [{"timestamp": "2026-01-01T10:00:00+00:00", "value": -2.5}],
+        )
+        expected_benchmark = {
+            "ticker": "SP500",
+            "name": "S&P 500",
+            "series": [
+                {"timestamp": "2026-01-01T10:00:00+00:00", "value": 0.75}
+            ],
+        }
+        self.assertEqual(
+            public_data["charts"]["benchmark_series"],
+            [expected_benchmark],
+        )
+        self.assertEqual(
+            public_data["charts"]["benchmark_period_series"]["1W"],
+            [
+                {
+                    **expected_benchmark,
+                    "series": [
+                        {
+                            "timestamp": "2026-01-01T10:00:00+00:00",
+                            "value": 1.25,
+                        }
+                    ],
+                }
+            ],
+        )
+        self.assertEqual(
+            public_data["charts"]["portfolio_return_series"],
+            [{"timestamp": "2026-01-01T00:00:00+00:00", "value": -4.25}],
+        )
+        self.assertEqual(
+            public_data["charts"]["portfolio_transaction_events"],
+            [
+                {
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "ticker": "EX",
+                    "action": "BUY",
+                }
+            ],
+        )
         self.assertNotIn("portfolio_activity", public_data)
         self.assertEqual(
             public_data["private_portfolio_encrypted"],
@@ -7428,6 +7571,12 @@ class SentimentTests(unittest.TestCase):
         serialized = json.dumps(public_data, allow_nan=False)
         self.assertNotIn("105.0", serialized)
         self.assertNotIn("80.0", serialized)
+        self.assertNotIn("987654.32", serialized)
+        self.assertNotIn("shares", serialized)
+        self.assertNotIn(
+            "price_eur",
+            public_data["charts"]["portfolio_transaction_events"][0],
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             html_path = root / "index.html"
@@ -7448,11 +7597,42 @@ class SentimentTests(unittest.TestCase):
             PortfolioAsset("Example", "EX", 2.5, 80.0, "EUR"),
             prices_eur={"Hoy": 42.0},
             current_value_eur=105.0,
-            returns_pct={"1D": 1.5},
+            returns_pct={"1D": 1.5, "1W": -2.25, "1M": 0.0},
             max_return_pct=31.25,
         )
 
-        html = render_dashboard([], portfolio=[position], private_view=False)
+        chart_data = DashboardCharts(
+            portfolio=[
+                {
+                    "ticker": "EX",
+                    "name": "Example",
+                    "returns_pct_by_period": {"YTD": 3.5},
+                }
+            ],
+            portfolio_profit_series=[
+                {"timestamp": "2026-01-01T00:00:00+00:00", "value": 987654.32}
+            ],
+            portfolio_return_series=[
+                {"timestamp": "2026-01-01T00:00:00+00:00", "value": -4.25},
+                {"timestamp": "2026-02-01T00:00:00+00:00", "value": 2.5},
+            ],
+            portfolio_transaction_events=[
+                {
+                    "timestamp": "2026-01-01T00:00:00+00:00",
+                    "ticker": "EX",
+                    "action": "BUY",
+                    "shares": 2.5,
+                    "price_eur": 42.0,
+                    "amount_eur": 105.0,
+                }
+            ],
+        )
+        html = render_dashboard(
+            [],
+            portfolio=[position],
+            chart_data=chart_data,
+            private_view=False,
+        )
         section_start = html.find('<section id="portfolio"')
         section_end = html.find('<section id="watchlist"', section_start)
         public_portfolio_html = html[section_start:section_end]
@@ -7464,6 +7644,34 @@ class SentimentTests(unittest.TestCase):
         self.assertNotIn("105.00", public_portfolio_html)
         self.assertIn("100.00 %", public_portfolio_html)
         self.assertIn("31.25 %", public_portfolio_html)
+        self.assertIn(
+            'data-portfolio-period="1D" data-portfolio-kind="return" '
+            'class="text-bullish">+1.50 %',
+            public_portfolio_html,
+        )
+        self.assertIn(
+            'data-portfolio-period="1W" data-portfolio-kind="return" '
+            'class="text-bearish">-2.25 %',
+            public_portfolio_html,
+        )
+        self.assertIn(
+            'data-portfolio-period="1M" data-portfolio-kind="return" '
+            'class="text-neutral">+0.00 %',
+            public_portfolio_html,
+        )
+        self.assertIn(
+            'data-portfolio-period="YTD" data-portfolio-kind="return" '
+            'class="text-bullish">+3.50 %',
+            public_portfolio_html,
+        )
+        self.assertIn('<select id="portfolio-period" class="sort-select">', public_portfolio_html)
+        self.assertIn('<option value="YTD">YTD</option>', public_portfolio_html)
+        self.assertNotIn('id="portfolio-metric"', public_portfolio_html)
+        self.assertNotIn("Precio de cierre", public_portfolio_html)
+        self.assertIn("Cartera vs. referencias", public_portfolio_html)
+        self.assertIn('id="portfolio-history-chart"', public_portfolio_html)
+        self.assertIn("Rendimiento neto acumulado (%)", public_portfolio_html)
+        self.assertNotIn("987654.32", html)
 
     @patch("daily_report.enrich_reports_with_rsi14")
     @patch(

@@ -10481,10 +10481,89 @@ def _public_chart_payload(charts: dict[str, Any]) -> dict[str, Any]:
         for item in charts.get("portfolio", [])
         if isinstance(item, dict)
     ]
+
+    def public_return_series(series: Any) -> list[dict[str, Any]]:
+        if not isinstance(series, list):
+            return []
+        safe_points = []
+        for point in series:
+            if not isinstance(point, dict) or not isinstance(point.get("timestamp"), str):
+                continue
+            value = _finite_float(point.get("value"))
+            if value is not None:
+                safe_points.append({"timestamp": point["timestamp"], "value": value})
+        return safe_points
+
+    def public_period_series(series_by_period: Any) -> dict[str, list[dict[str, Any]]]:
+        if not isinstance(series_by_period, dict):
+            return {}
+        return {
+            period: public_return_series(series)
+            for period, series in series_by_period.items()
+            if isinstance(period, str)
+        }
+
+    def public_benchmark_series(series_list: Any) -> list[dict[str, Any]]:
+        if not isinstance(series_list, list):
+            return []
+        benchmarks = []
+        for item in series_list:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("ticker"), str)
+                or not isinstance(item.get("name"), str)
+            ):
+                continue
+            benchmarks.append(
+                {
+                    "ticker": item["ticker"],
+                    "name": item["name"],
+                    "series": public_return_series(item.get("series")),
+                }
+            )
+        return benchmarks
+
+    def public_benchmark_period_series(
+        series_by_period: Any,
+    ) -> dict[str, list[dict[str, Any]]]:
+        if not isinstance(series_by_period, dict):
+            return {}
+        return {
+            period: public_benchmark_series(series_list)
+            for period, series_list in series_by_period.items()
+            if isinstance(period, str)
+        }
+
+    public["portfolio_series"] = public_return_series(
+        charts.get("portfolio_series", [])
+    )
+    public["portfolio_period_series"] = public_period_series(
+        charts.get("portfolio_period_series", {})
+    )
+    public["portfolio_return_series"] = public_return_series(
+        charts.get("portfolio_return_series", [])
+    )
+    public["benchmark_series"] = public_benchmark_series(
+        charts.get("benchmark_series", [])
+    )
+    public["benchmark_period_series"] = public_benchmark_period_series(
+        charts.get("benchmark_period_series", {})
+    )
+    public["benchmark_history_series"] = public_benchmark_series(
+        charts.get("benchmark_history_series", [])
+    )
     public["portfolio_history_series"] = []
     public["portfolio_profit_series"] = []
     public["portfolio_intraday_profit_series"] = []
-    public["portfolio_transaction_events"] = []
+    public["portfolio_transaction_events"] = [
+        {
+            key: event[key]
+            for key in ("timestamp", "ticker", "action")
+            if key in event
+        }
+        for event in charts.get("portfolio_transaction_events", [])
+        if isinstance(event, dict)
+    ]
     public.pop("portfolio_value_eur", None)
     return public
 
@@ -10647,6 +10726,7 @@ def _format_live_number(value: float | None) -> str:
 
 def _public_portfolio_section(
     portfolio: list[PortfolioPosition],
+    chart_data: DashboardCharts,
 ) -> str:
     total_value = sum(
         _finite_float(position.current_value_eur) or 0
@@ -10659,6 +10739,20 @@ def _public_portfolio_section(
             return "—"
         return f"{numeric:+.2f} %"
 
+    def format_percent_cell(value: float | None, period: str) -> str:
+        numeric = _finite_float(value)
+        return (
+            f'<td hidden data-label="Rendimiento {period}" '
+            f'data-portfolio-period="{period}" data-portfolio-kind="return" '
+            f'class="{_portfolio_result_class(numeric)}">'
+            f'{format_percent(numeric)}</td>'
+        )
+
+    ytd_returns = {
+        item.get("ticker"): item.get("returns_pct_by_period", {}).get("YTD")
+        for item in chart_data.portfolio
+        if isinstance(item, dict)
+    }
     rows = []
     for position in portfolio:
         current_value = _finite_float(position.current_value_eur)
@@ -10669,6 +10763,20 @@ def _public_portfolio_section(
         )
         weight_text = f"{weight:.2f} %" if weight is not None else "—"
         max_return = _finite_float(position.max_return_pct)
+        period_returns = {
+            period: position.returns_pct.get(period)
+            for period, _ in PORTFOLIO_PERIODS
+        }
+        period_returns.update(
+            {
+                "YTD": ytd_returns.get(position.asset.ticker),
+                "MAX": max_return,
+            }
+        )
+        return_cells = "".join(
+            format_percent_cell(period_returns.get(period), period)
+            for period in ("1D", "1W", "1M", "6M", "YTD", "1Y", "MAX")
+        )
         rows.append(
             f'<tr data-ticker="{_esc(position.asset.ticker)}">'
             '<th scope="row" data-label="Activo"><div class="portfolio-asset-line">'
@@ -10691,12 +10799,7 @@ def _public_portfolio_section(
             '<path d="M6 3.75h8l4 4v12.5H6z"/><path d="M14 3.75v4h4M9 12h6M9 15h6"/>'
             '</svg></button></div></div></div></th>'
             f'<td data-label="Peso">{weight_text}</td>'
-            f'<td data-label="1D">{format_percent(position.returns_pct.get("1D"))}</td>'
-            f'<td data-label="1W">{format_percent(position.returns_pct.get("1W"))}</td>'
-            f'<td data-label="1M">{format_percent(position.returns_pct.get("1M"))}</td>'
-            f'<td data-label="6M">{format_percent(position.returns_pct.get("6M"))}</td>'
-            f'<td data-label="1Y">{format_percent(position.returns_pct.get("1Y"))}</td>'
-            f'<td data-label="MAX">{format_percent(max_return)}</td>'
+            f'{return_cells}'
             "</tr>"
         )
     total_invested = sum(position.asset.investment_eur for position in portfolio)
@@ -10705,13 +10808,35 @@ def _public_portfolio_section(
         if total_value > 0 and total_invested > 0
         else None
     )
-    return f"""<section id="portfolio" class="dashboard-view" aria-label="Mi cartera" hidden>
+    return_class = _portfolio_result_class(portfolio_return)
+    portfolio_history_chart_html = (
+        '<article class="market-chart-card chart-resize-target portfolio-history-card">'
+        '<div class="section-heading"><h3>Rendimiento neto acumulado (%)</h3></div>'
+        '<p id="portfolio-history-chart-status" class="chart-status" aria-live="polite">Calculando rendimiento…</p>'
+        '<svg id="portfolio-history-chart" class="average-chart" role="img" '
+        'aria-label="Rendimiento porcentual neto de la cartera, incluidos comisiones, dividendos y Saveback"></svg>'
+        '<p class="portfolio-note">La serie histórica incluye comisiones, dividendos y Saveback; '
+        'en 1D muestra la variación ponderada intradía. Se excluyen impuestos. '
+        'Los marcadores indican movimientos sin importes ni participaciones.</p>'
+        '</article>'
+        if chart_data.portfolio_return_series
+        else ""
+    )
+    return f"""<section id="portfolio" class="dashboard-view" data-public-portfolio="true" aria-label="Mi cartera" hidden>
       <section aria-labelledby="portfolio-title">
         <div class="section-heading"><h2 id="portfolio-title">Mi cartera</h2>
-          <span>Importes y unidades protegidos · distribución y rendimiento en porcentajes</span></div>
+          <div class="portfolio-controls">
+            <label for="portfolio-period">Rango</label>
+            <select id="portfolio-period" class="sort-select">
+              <option value="1D" selected>1D</option><option value="1W">1W</option>
+              <option value="1M">1M</option><option value="6M">6M</option>
+              <option value="YTD">YTD</option><option value="1Y">1Y</option>
+              <option value="MAX">MAX</option>
+            </select>
+          </div></div>
         <div class="portfolio-panel">
           <p class="portfolio-total">Rendimiento MAX ponderado:
-            <strong>{format_percent(portfolio_return)}</strong></p>
+            <strong class="{return_class}">{format_percent(portfolio_return)}</strong></p>
           <div class="portfolio-visualizations">
             <article class="market-chart-card chart-resize-target">
               <h3>Mapa de calor · Mi cartera</h3>
@@ -10725,12 +10850,12 @@ def _public_portfolio_section(
                 aria-label="Rendimiento porcentual de la cartera frente a índices"></svg>
             </article>
           </div>
+          {portfolio_history_chart_html}
           <div class="portfolio-table-wrap">
             <table class="portfolio-table">
               <thead><tr><th scope="col">Activo</th><th scope="col">Peso</th>
-                <th scope="col">1D</th><th scope="col">1W</th><th scope="col">1M</th>
-                <th scope="col">6M</th><th scope="col">1Y</th><th scope="col">MAX</th></tr></thead>
-              <tbody>{"".join(rows) or '<tr><td colspan="8">No hay porcentajes de cartera disponibles.</td></tr>'}</tbody>
+                <th scope="col" id="portfolio-selected-heading">Rendimiento 1D</th></tr></thead>
+              <tbody>{"".join(rows) or '<tr><td colspan="3">No hay porcentajes de cartera disponibles.</td></tr>'}</tbody>
             </table>
           </div>
           <p class="portfolio-note">Para consultar importes, unidades y el análisis completo,
@@ -10783,10 +10908,16 @@ def _portfolio_cell(value: float | None, suffix: str = "", decimals: int = 2) ->
     return f"{_format_number(value, decimals)}{suffix}"
 
 
+def _portfolio_result_class(value: float | None) -> str:
+    if value is None or value == 0:
+        return "text-neutral"
+    return "text-bullish" if value > 0 else "text-bearish"
+
+
 def _portfolio_change(value: float | None) -> str:
     if value is None:
         return '<td class="text-neutral">—</td>'
-    css_class = "text-bullish" if value > 0 else "text-bearish" if value < 0 else "text-neutral"
+    css_class = _portfolio_result_class(value)
     sign = "+" if value > 0 else ""
     return f'<td class="{css_class}">{sign}{_format_number(value)}%</td>'
 
@@ -10795,11 +10926,7 @@ def _portfolio_value(value: float | None, kind: str) -> str:
     if kind == "return":
         return _portfolio_change(value)
     if kind == "profit":
-        css_class = (
-            "text-bullish" if value is not None and value > 0
-            else "text-bearish" if value is not None and value < 0
-            else ""
-        )
+        css_class = _portfolio_result_class(value)
         return f'<td class="{css_class}">{_portfolio_cell(value, " €")}</td>'
     return f"<td>{_portfolio_cell(value, ' €')}</td>"
 
@@ -11635,36 +11762,39 @@ PORTFOLIO_SCRIPT = """<script>
   const metricSelect = document.getElementById('portfolio-metric');
   const heading = document.getElementById('portfolio-selected-heading');
   const cells = Array.from(document.querySelectorAll('[data-portfolio-period]'));
-  if (!periodSelect || !metricSelect || !heading) return;
+  const publicPortfolio = document.querySelector(
+    '#portfolio[data-public-portfolio="true"]'
+  );
+  if (!periodSelect || !heading || (!publicPortfolio && !metricSelect)) return;
 
-  const historicalOptions = [
-    ['return', 'Rendimiento (%)'],
-    ['close', 'Precio de cierre (€)'],
-  ];
-  const ytdOptions = [
-    ['return', 'Rendimiento (%)'],
-  ];
-  const maxOptions = [
-    ['profit', 'Ganancia absoluta (€)'],
-    ['return', 'Rendimiento (%)'],
-  ];
+  const returnOnlyOptions = [['return', 'Rendimiento (%)']];
+  const historicalOptions = publicPortfolio
+    ? returnOnlyOptions
+    : [...returnOnlyOptions, ['close', 'Precio de cierre (€)']];
+  const ytdOptions = returnOnlyOptions;
+  const maxOptions = publicPortfolio
+    ? returnOnlyOptions
+    : [['profit', 'Ganancia absoluta (€)'], ...returnOnlyOptions];
 
   function updatePortfolioView() {
     const period = periodSelect.value;
     const options = period === 'MAX'
       ? maxOptions
       : period === 'YTD' ? ytdOptions : historicalOptions;
-    const previousValue = metricSelect.value;
-    metricSelect.replaceChildren(...options.map(([value, label]) => {
-      const option = document.createElement('option');
-      option.value = value;
-      option.textContent = label;
-      return option;
-    }));
-    metricSelect.value = options.some(([value]) => value === previousValue)
-      ? previousValue
-      : options[0][0];
-    const kind = metricSelect.value;
+    let kind = 'return';
+    if (metricSelect) {
+      const previousValue = metricSelect.value;
+      metricSelect.replaceChildren(...options.map(([value, label]) => {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        return option;
+      }));
+      metricSelect.value = options.some(([value]) => value === previousValue)
+        ? previousValue
+        : options[0][0];
+      kind = metricSelect.value;
+    }
     heading.textContent = period === 'MAX'
       ? (kind === 'profit' ? 'Ganancia MAX' : 'Rendimiento MAX')
       : `${kind === 'close' ? 'Cierre' : 'Rendimiento'} ${period}`;
@@ -11677,7 +11807,7 @@ PORTFOLIO_SCRIPT = """<script>
   }
 
   periodSelect.addEventListener('change', updatePortfolioView);
-  metricSelect.addEventListener('change', updatePortfolioView);
+  metricSelect?.addEventListener('change', updatePortfolioView);
   updatePortfolioView();
 })();
 </script>"""
@@ -11926,7 +12056,9 @@ CHARTS_SCRIPT = """<script>
     const primarySeries = series.filter((point) => Number.isFinite(point.value));
     const sets = [
       {
-        name: historical && unit === '€' ? 'Beneficio neto' : historical ? 'Valor cartera' : 'Cartera',
+        name: historical
+          ? unit === '€' ? 'Beneficio neto' : 'Rendimiento neto'
+          : 'Cartera',
         series: primarySeries,
         color: colors[0],
       },
@@ -11952,14 +12084,12 @@ CHARTS_SCRIPT = """<script>
 
     const lastPoint = validSeries[validSeries.length - 1];
     const mean = lastPoint.value;
-    const color = historical && unit !== '€'
-      ? colors[0]
-      : mean > 0 ? '#20d69a' : mean < 0 ? '#ff647c' : '#8b98ac';
+    const color = mean > 0 ? '#20d69a' : mean < 0 ? '#ff647c' : '#8b98ac';
     if (status) {
       status.textContent = historical
         ? (unit === '€'
           ? `Beneficio neto actual ${mean > 0 ? '+' : ''}${mean.toFixed(2)} € · ${validSeries.length} cierres`
-          : `Valor estimado actual ${mean.toFixed(2)} € · ${validSeries.length} cierres`)
+          : `Rendimiento neto actual ${mean > 0 ? '+' : ''}${mean.toFixed(2)}% · ${validSeries.length} cierres`)
         : `${unit === '€' ? 'Variación actual' : 'Media ponderada actual'} ${
           mean > 0 ? '+' : ''
         }${mean.toFixed(2)}${unit} · ${validSeries.length} intervalos`;
@@ -12116,14 +12246,18 @@ CHARTS_SCRIPT = """<script>
       : profitPeriod === 'TOTAL'
         ? fullProfit
         : fullProfit.filter((point) => new Date(point.timestamp) >= startDate);
+    const isPublicReturnHistory = !fullProfit.length && fullReturns.length > 0;
+    const selectedPublicReturn = period === '1D'
+      ? payload.portfolio_series || []
+      : normalizeSeries(fullReturns, startDate);
     renderAverageLine(
       'portfolio-history-chart',
-      selectedProfit,
+      isPublicReturnHistory ? selectedPublicReturn : selectedProfit,
       [],
       true,
       true,
       payload.portfolio_transaction_events || [],
-      '€'
+      isPublicReturnHistory ? '%' : '€'
     );
 
     const selectedPortfolioReturn = period === '1D'
@@ -12511,10 +12645,19 @@ CHARTS_SCRIPT = """<script>
         const totalProfitNode = document.querySelector('[data-portfolio-total-profit]');
         const totalReturnNode = document.querySelector('[data-portfolio-total-return]');
         if (totalValueNode) totalValueNode.textContent = `${formatLiveNumber(totalValue)} €`;
-        if (totalProfitNode) totalProfitNode.textContent = `${formatLiveNumber(totalValue - totalInvested)} €`;
+        if (totalProfitNode) {
+          const totalProfit = totalValue - totalInvested;
+          totalProfitNode.textContent = `${formatLiveNumber(totalProfit)} €`;
+          totalProfitNode.className = totalProfit > 0
+            ? 'text-bullish'
+            : totalProfit < 0 ? 'text-bearish' : 'text-neutral';
+        }
         if (totalReturnNode && totalInvested > 0) {
           const totalReturn = (totalValue / totalInvested - 1) * 100;
           totalReturnNode.textContent = `${totalReturn > 0 ? '+' : ''}${formatLiveNumber(totalReturn)}%`;
+          totalReturnNode.className = totalReturn > 0
+            ? 'text-bullish'
+            : totalReturn < 0 ? 'text-bearish' : 'text-neutral';
         }
       }
       payload.watchlist?.forEach((item) => {
@@ -13907,8 +14050,10 @@ def render_dashboard(
         portfolio_total = (
             f'<p class="portfolio-total">Valor actual: <strong data-portfolio-total-value>{_format_live_number(total_value)} €</strong>'
             f' · Inversión base: {_portfolio_cell(total_invested, " €")}'
-            f' · Ganancia MAX: <strong data-portfolio-total-profit>{_format_live_number(total_profit)} €</strong> '
-            f'(<span data-portfolio-total-return>{_format_live_number(total_return)}%</span>)</p>'
+            f' · Ganancia MAX: <strong data-portfolio-total-profit '
+            f'class="{_portfolio_result_class(total_profit)}">{_format_live_number(total_profit)} €</strong> '
+            f'(<span data-portfolio-total-return '
+            f'class="{_portfolio_result_class(total_return)}">{_format_live_number(total_return)}%</span>)</p>'
         )
     elif portfolio:
         portfolio_total = (
@@ -14737,7 +14882,7 @@ def render_dashboard(
         return dashboard_html
     return _replace_portfolio_section(
         dashboard_html,
-        _public_portfolio_section(portfolio),
+        _public_portfolio_section(portfolio, chart_data),
     )
 
 
