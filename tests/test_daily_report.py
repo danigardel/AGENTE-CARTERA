@@ -1983,8 +1983,8 @@ class SentimentTests(unittest.TestCase):
         charts = DashboardCharts(
             sparklines={
                 "EX": [
-                    {"timestamp": "2026-10-18T10:00:00+02:00", "value": 9.5},
-                    {"timestamp": "2026-10-18T10:05:00+02:00", "value": 10.0},
+                    {"timestamp": "2026-10-18T10:00:00+02:00", "value": -0.5},
+                    {"timestamp": "2026-10-18T10:05:00+02:00", "value": 0.0},
                 ]
             }
         )
@@ -2008,6 +2008,7 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("payload.sparklines?.[ticker]", html)
         self.assertIn("node.setAttribute('hidden', '')", html)
         self.assertIn("node.removeAttribute('hidden')", html)
+        self.assertIn('"value": -0.5', html)
 
     @patch("daily_report.yf.download")
     def test_portfolio_period_chart_payload_contains_daily_returns_and_benchmarks(
@@ -3641,10 +3642,12 @@ class SentimentTests(unittest.TestCase):
         ):
             self.assertAlmostEqual(actual, expected)
         self.assertEqual(charts.portfolio[0]["ticker"], "AAA")
-        self.assertEqual(
+        for actual, expected in zip(
             [point["value"] for point in charts.sparklines["AAA"]],
-            [101, 102],
-        )
+            [1, 2],
+            strict=True,
+        ):
+            self.assertAlmostEqual(actual, expected)
         self.assertEqual(download_mock.call_count, 2)
 
     @patch("daily_report.yf.download", return_value=pd.DataFrame())
@@ -3671,10 +3674,12 @@ class SentimentTests(unittest.TestCase):
 
         charts = collect_chart_data([report], [])
 
-        self.assertEqual(
+        for actual, expected in zip(
             [point["value"] for point in charts.sparklines["SPX.SG"]],
-            [105, 110],
-        )
+            [5, 10],
+            strict=True,
+        ):
+            self.assertAlmostEqual(actual, expected)
         for actual, expected in zip(
             [point["value"] for point in charts.watchlist_series],
             [5, 10],
@@ -7445,11 +7450,38 @@ class SentimentTests(unittest.TestCase):
             },
             "charts": {
                 "watchlist": [{"ticker": "EX", "price": 37.25, "value": 42.0}],
+                "watchlist_series": [
+                    {
+                        "timestamp": "2026-01-01T10:00:00+00:00",
+                        "value": 0.75,
+                        "price_eur": 987654.32,
+                    }
+                ],
+                "sparklines": {
+                    "EX": [
+                        {
+                            "timestamp": "2026-01-01T10:00:00+00:00",
+                            "value": -0.5,
+                            "price_eur": 987654.32,
+                        },
+                        {
+                            "timestamp": "2026-01-01T10:05:00+00:00",
+                            "value": 1.25,
+                            "price_eur": 987654.32,
+                        },
+                    ]
+                },
                 "portfolio_series": [
                     {
                         "timestamp": "2026-01-01T10:00:00+00:00",
                         "value": 1.5,
                         "amount_eur": 987654.32,
+                    }
+                ],
+                "portfolio_intraday_profit_series": [
+                    {
+                        "timestamp": "2026-01-01T10:00:00+00:00",
+                        "value": 987654.32,
                     }
                 ],
                 "portfolio_period_series": {
@@ -7532,6 +7564,17 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(public_data["watchlist"][0]["current_price_eur"], 37.25)
         self.assertEqual(public_data["charts"]["watchlist"][0]["price"], 37.25)
         self.assertEqual(
+            public_data["charts"]["watchlist_series"],
+            [{"timestamp": "2026-01-01T10:00:00+00:00", "value": 0.75}],
+        )
+        self.assertEqual(
+            public_data["charts"]["sparklines"]["EX"],
+            [
+                {"timestamp": "2026-01-01T10:00:00+00:00", "value": -0.5},
+                {"timestamp": "2026-01-01T10:05:00+00:00", "value": 1.25},
+            ],
+        )
+        self.assertEqual(
             public_data["macro_indicators"]["vix"]["price"],
             18.5,
         )
@@ -7555,6 +7598,7 @@ class SentimentTests(unittest.TestCase):
         )
         self.assertEqual(public_data["charts"]["portfolio_history_series"], [])
         self.assertEqual(public_data["charts"]["portfolio_profit_series"], [])
+        self.assertEqual(public_data["charts"]["portfolio_intraday_profit_series"], [])
         self.assertEqual(
             public_data["charts"]["portfolio_series"],
             [{"timestamp": "2026-01-01T10:00:00+00:00", "value": 1.5}],
@@ -7611,6 +7655,7 @@ class SentimentTests(unittest.TestCase):
         self.assertNotIn("105.0", serialized)
         self.assertNotIn("80.0", serialized)
         self.assertNotIn("987654.32", serialized)
+        self.assertNotIn('"price_eur"', serialized)
         self.assertNotIn("shares", serialized)
         self.assertNotIn(
             "price_eur",
@@ -7648,6 +7693,18 @@ class SentimentTests(unittest.TestCase):
                     "returns_pct_by_period": {"YTD": 3.5},
                 }
             ],
+            portfolio_series=[
+                {"timestamp": "2026-01-01T10:00:00+00:00", "value": 1.25}
+            ],
+            portfolio_intraday_profit_series=[
+                {"timestamp": "2026-01-01T10:00:00+00:00", "value": 987654.32}
+            ],
+            sparklines={
+                "EX": [
+                    {"timestamp": "2026-01-01T10:00:00+00:00", "value": -0.5},
+                    {"timestamp": "2026-01-01T10:05:00+00:00", "value": 0.75},
+                ]
+            },
             portfolio_profit_series=[
                 {"timestamp": "2026-01-01T00:00:00+00:00", "value": 987654.32}
             ],
@@ -7711,6 +7768,54 @@ class SentimentTests(unittest.TestCase):
         self.assertIn('id="portfolio-history-chart"', public_portfolio_html)
         self.assertIn("Rendimiento neto acumulado (%)", public_portfolio_html)
         self.assertNotIn("987654.32", html)
+        chart_payload_start = html.index(
+            '<script type="application/json" id="dashboard-chart-data">'
+        ) + len('<script type="application/json" id="dashboard-chart-data">')
+        chart_payload_end = html.index("</script>", chart_payload_start)
+        chart_payload = json.loads(html[chart_payload_start:chart_payload_end])
+        self.assertEqual(
+            chart_payload["portfolio_series"],
+            [{"timestamp": "2026-01-01T10:00:00+00:00", "value": 1.25}],
+        )
+        self.assertEqual(
+            chart_payload["sparklines"]["EX"],
+            [
+                {"timestamp": "2026-01-01T10:00:00+00:00", "value": -0.5},
+                {"timestamp": "2026-01-01T10:05:00+00:00", "value": 0.75},
+            ],
+        )
+        self.assertEqual(chart_payload["portfolio_intraday_profit_series"], [])
+        self.assertIn("payload.portfolio_series || []", html)
+        self.assertIn(
+            "addPoint(payload.sparklines[ticker], {timestamp, value: daily})",
+            html,
+        )
+
+    def test_private_dashboard_keeps_intraday_profit_series_in_euros(self):
+        private_series = [
+            {"timestamp": "2026-01-01T10:00:00+00:00", "value": 12.34}
+        ]
+        html = render_dashboard(
+            [],
+            chart_data=DashboardCharts(
+                portfolio_intraday_profit_series=private_series,
+            ),
+            private_view=True,
+        )
+        chart_payload_start = html.index(
+            '<script type="application/json" id="dashboard-chart-data">'
+        ) + len('<script type="application/json" id="dashboard-chart-data">')
+        chart_payload_end = html.index("</script>", chart_payload_start)
+        chart_payload = json.loads(html[chart_payload_start:chart_payload_end])
+
+        self.assertEqual(
+            chart_payload["portfolio_intraday_profit_series"],
+            private_series,
+        )
+        self.assertIn(
+            ": payload.portfolio_intraday_profit_series || []",
+            html,
+        )
 
     @patch("daily_report.enrich_reports_with_rsi14")
     @patch(

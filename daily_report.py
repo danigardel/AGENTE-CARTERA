@@ -9455,6 +9455,8 @@ def collect_chart_data(
             )
             if close_series is None:
                 continue
+            if previous_close is None or previous_close <= 0:
+                continue
             chart_data.sparklines[ticker] = [
                 {
                     "timestamp": (
@@ -9462,13 +9464,11 @@ def collect_chart_data(
                         if hasattr(timestamp, "isoformat")
                         else str(timestamp)
                     ),
-                    "value": float(close),
+                    "value": (float(close) / previous_close - 1) * 100,
                 }
                 for timestamp, close in close_series.items()
                 if _finite_float(close) is not None and _finite_float(close) > 0
             ]
-            if previous_close is None or previous_close <= 0:
-                continue
             for timestamp, close in close_series.items():
                 close_value = _finite_float(close)
                 if close_value is None or close_value <= 0:
@@ -10502,6 +10502,20 @@ def _public_chart_payload(charts: dict[str, Any]) -> dict[str, Any]:
             for period, series in series_by_period.items()
             if isinstance(period, str)
         }
+
+    def public_sparklines(sparklines: Any) -> dict[str, list[dict[str, Any]]]:
+        if not isinstance(sparklines, dict):
+            return {}
+        return {
+            ticker: public_return_series(series)
+            for ticker, series in sparklines.items()
+            if isinstance(ticker, str)
+        }
+
+    public["watchlist_series"] = public_return_series(
+        charts.get("watchlist_series", [])
+    )
+    public["sparklines"] = public_sparklines(charts.get("sparklines", {}))
 
     def public_benchmark_series(series_list: Any) -> list[dict[str, Any]]:
         if not isinstance(series_list, list):
@@ -12402,14 +12416,19 @@ CHARTS_SCRIPT = """<script>
     renderHeatmap('watchlist-heatmap', payload.watchlist);
     const portfolioPeriod = document.getElementById('portfolio-period')?.value || '1D';
     renderHeatmap('portfolio-heatmap', payload.portfolio, true, portfolioPeriod);
+    const publicPortfolio = document.querySelector(
+      '#portfolio[data-public-portfolio="true"]'
+    );
     renderAverageLine(
       'watchlist-average-chart',
-      payload.portfolio_intraday_profit_series || [],
+      publicPortfolio
+        ? payload.portfolio_series || []
+        : payload.portfolio_intraday_profit_series || [],
       [],
       false,
       false,
       [],
-      '€'
+      publicPortfolio ? '%' : '€'
     );
     const activePeriod = document.getElementById('portfolio-period')?.value || '1D';
     window.DashboardPortfolioChartSelect(activePeriod);
@@ -12559,10 +12578,10 @@ CHARTS_SCRIPT = """<script>
         dailyChangePct: daily,
         currentDay,
       };
-      if (currentDay) {
+      if (currentDay && daily !== null) {
         payload.sparklines ||= {};
         payload.sparklines[ticker] ||= [];
-        addPoint(payload.sparklines[ticker], {timestamp, value: price});
+        addPoint(payload.sparklines[ticker], {timestamp, value: daily});
       }
 
       document.querySelectorAll('.stock-card').forEach((card) => {
@@ -14387,6 +14406,16 @@ def render_dashboard(
         if chart_data.portfolio_profit_series
         else ""
     )
+    overview_chart_status = (
+        "Calculando beneficio o pérdida intradía…"
+        if private_view
+        else "Calculando rendimiento porcentual intradía…"
+    )
+    overview_chart_aria = (
+        "Beneficio o pérdida intradía de la cartera"
+        if private_view
+        else "Rendimiento porcentual intradía de la cartera"
+    )
 
     dashboard_html = f"""<!doctype html>
 <html lang="es">
@@ -14891,8 +14920,8 @@ def render_dashboard(
         </article>
         <article class="market-chart-card chart-resize-target">
           <h3>Mi cartera · Hoy</h3>
-          <p id="watchlist-average-chart-status" class="chart-status" aria-live="polite">Calculando variación diaria…</p>
-          <svg id="watchlist-average-chart" class="average-chart" role="img" aria-label="Beneficio o pérdida intradía de la cartera"></svg>
+          <p id="watchlist-average-chart-status" class="chart-status" aria-live="polite">{overview_chart_status}</p>
+          <svg id="watchlist-average-chart" class="average-chart" role="img" aria-label="{overview_chart_aria}"></svg>
         </article>
       </div>
     </section>
