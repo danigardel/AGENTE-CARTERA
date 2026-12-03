@@ -11599,6 +11599,218 @@ CHAT_SCRIPT = """<script>
 </script>"""
 
 
+LIQUID_BG_SCRIPT = """<script>
+(() => {
+  const canvas = document.getElementById('liquid-bg');
+  if (!canvas) return;
+
+  const setSolidFallback = () => {
+    canvas.style.display = 'none';
+    document.documentElement.style.backgroundColor = '#08090c';
+  };
+  let gl;
+  try {
+    gl = canvas.getContext('webgl', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      powerPreference: 'low-power',
+    });
+  } catch {
+    setSolidFallback();
+    return;
+  }
+  if (!gl) {
+    setSolidFallback();
+    return;
+  }
+
+  const vsSource = `
+    attribute vec2 a_pos;
+    void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+  `;
+
+  const fsSource = `
+    precision highp float;
+    uniform vec2 u_res;
+    uniform float u_time;
+
+    float smin(float a, float b, float k) {
+      float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+      return mix(b, a, h) - k * h * (1.0 - h);
+    }
+
+    void main() {
+      vec2 uv = (gl_FragCoord.xy - 0.5 * u_res) / min(u_res.x, u_res.y);
+      float t = u_time * 0.25;
+
+      float d = 100.0;
+      d = smin(d, length(uv - vec2(sin(t * 0.9) * 0.28, cos(t * 0.7) * 0.34)) - 0.19, 0.22);
+      d = smin(d, length(uv - vec2(cos(t * 0.8 + 1.2) * 0.32, sin(t * 1.1 + 0.5) * 0.30)) - 0.16, 0.22);
+      d = smin(d, length(uv - vec2(sin(t * 0.6 + 2.4) * 0.25, cos(t * 0.85 + 1.8) * 0.38)) - 0.22, 0.24);
+      d = smin(d, length(uv - vec2(cos(t * 1.15 + 3.1) * 0.35, sin(t * 0.65 + 2.1) * 0.26)) - 0.12, 0.20);
+      d = smin(d, length(uv - vec2(sin(t * 0.75 + 4.2) * 0.20, cos(t * 0.95 + 3.5) * 0.32)) - 0.14, 0.20);
+      d = smin(d, length(uv - vec2(cos(t * 0.55 + 5.0) * 0.30, sin(t * 0.75 + 4.4) * 0.36)) - 0.17, 0.22);
+
+      float inside = smoothstep(0.012, -0.012, d);
+      float rim = exp(d * 13.0) * inside;
+
+      vec3 bg   = vec3(0.031, 0.035, 0.045);
+      vec3 core = vec3(0.062, 0.090, 0.145);
+      vec3 glow = vec3(0.240, 0.335, 0.480);
+
+      vec3 col = mix(bg, core, inside) + glow * rim * 0.62;
+
+      float noise = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+      col += (noise - 0.5) / 255.0;
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const compileShader = (type, source) => {
+    const shader = gl.createShader(type);
+    if (!shader) return null;
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  };
+
+  const vertexShader = compileShader(gl.VERTEX_SHADER, vsSource);
+  const fragmentShader = compileShader(gl.FRAGMENT_SHADER, fsSource);
+  if (!vertexShader || !fragmentShader) {
+    if (vertexShader) gl.deleteShader(vertexShader);
+    if (fragmentShader) gl.deleteShader(fragmentShader);
+    setSolidFallback();
+    return;
+  }
+
+  const program = gl.createProgram();
+  if (!program) {
+    gl.deleteShader(vertexShader);
+    gl.deleteShader(fragmentShader);
+    setSolidFallback();
+    return;
+  }
+  gl.attachShader(program, vertexShader);
+  gl.attachShader(program, fragmentShader);
+  gl.linkProgram(program);
+  gl.deleteShader(vertexShader);
+  gl.deleteShader(fragmentShader);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    gl.deleteProgram(program);
+    setSolidFallback();
+    return;
+  }
+
+  const buffer = gl.createBuffer();
+  if (!buffer) {
+    gl.deleteProgram(program);
+    setSolidFallback();
+    return;
+  }
+  const positionAttribute = gl.getAttribLocation(program, 'a_pos');
+  const resolutionUniform = gl.getUniformLocation(program, 'u_res');
+  const timeUniform = gl.getUniformLocation(program, 'u_time');
+  if (positionAttribute < 0 || !resolutionUniform || !timeUniform) {
+    gl.deleteBuffer(buffer);
+    gl.deleteProgram(program);
+    setSolidFallback();
+    return;
+  }
+
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(
+    gl.ARRAY_BUFFER,
+    new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
+    gl.STATIC_DRAW
+  );
+  gl.useProgram(program);
+  gl.enableVertexAttribArray(positionAttribute);
+  gl.vertexAttribPointer(positionAttribute, 2, gl.FLOAT, false, 0, 0);
+
+  const motionPreference = window.matchMedia
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : {matches: false};
+  let animationFrame = 0;
+  let startTime = null;
+  let contextLost = false;
+  const resizeCanvas = () => {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const width = Math.max(1, Math.round(rect.width * dpr));
+    const height = Math.max(1, Math.round(rect.height * dpr));
+    if (canvas.width === width && canvas.height === height) return;
+    canvas.width = width;
+    canvas.height = height;
+    gl.viewport(0, 0, width, height);
+  };
+  const stopAnimation = () => {
+    if (animationFrame) window.cancelAnimationFrame(animationFrame);
+    animationFrame = 0;
+  };
+  const draw = (timestamp) => {
+    animationFrame = 0;
+    if (document.hidden || contextLost) return;
+    resizeCanvas();
+    let elapsed = 0;
+    if (!motionPreference.matches) {
+      if (startTime === null) startTime = timestamp;
+      elapsed = (timestamp - startTime) / 1000;
+    }
+    gl.uniform2f(resolutionUniform, canvas.width, canvas.height);
+    gl.uniform1f(timeUniform, elapsed);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+    if (!motionPreference.matches) {
+      animationFrame = window.requestAnimationFrame(draw);
+    }
+  };
+  const startAnimation = () => {
+    if (document.hidden || motionPreference.matches || animationFrame) return;
+    startTime = null;
+    animationFrame = window.requestAnimationFrame(draw);
+  };
+  const syncMotion = () => {
+    stopAnimation();
+    startTime = null;
+    if (document.hidden) return;
+    if (motionPreference.matches) draw(0);
+    else startAnimation();
+  };
+  const onResize = () => {
+    if (contextLost) return;
+    resizeCanvas();
+    if (motionPreference.matches && !document.hidden) draw(0);
+  };
+
+  canvas.addEventListener('webglcontextlost', (event) => {
+    event.preventDefault();
+    contextLost = true;
+    stopAnimation();
+    setSolidFallback();
+  });
+  document.addEventListener('visibilitychange', syncMotion);
+  window.addEventListener('resize', onResize, {passive: true});
+  if (motionPreference.addEventListener) {
+    motionPreference.addEventListener('change', syncMotion);
+  } else if (motionPreference.addListener) {
+    motionPreference.addListener(syncMotion);
+  }
+
+  resizeCanvas();
+  if (!document.hidden) {
+    if (motionPreference.matches) draw(0);
+    else startAnimation();
+  }
+})();
+</script>"""
+
+
 SORT_SCRIPT = """<script>
 (() => {
   const grid = document.getElementById('stock-grid');
@@ -14204,9 +14416,12 @@ def render_dashboard(
       --shadow-overlay: 0 16px 40px rgb(0 0 0 / 32%);
     }}
     * {{ box-sizing: border-box; }}
+    html {{ background: var(--bg); }}
+    #liquid-bg {{ position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0;
+      pointer-events: none; display: block; }}
     a, button, select, input, summary {{ touch-action: manipulation;
       -webkit-tap-highlight-color: rgb(120 170 255 / 18%); }}
-    body {{ width: 100%; min-width: 0; margin: 0; background: var(--bg);
+    body {{ width: 100%; min-width: 0; margin: 0; background: transparent;
       color: var(--text-primary); font: 15px/1.55 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }}
     a {{ color: var(--focus); text-decoration: none; }}
     a:hover {{ text-decoration: underline; }}
@@ -14217,7 +14432,7 @@ def render_dashboard(
       color: var(--text-primary); padding: 8px 12px; }}
     .skip-link:focus-visible {{ transform: translateY(0); }}
     section[id], h2[id], h3[id], .stock-card {{ scroll-margin-top: 72px; }}
-    .shell {{ width: min(100%, 1440px); min-width: 0; margin: 0 auto; padding: 32px 24px 48px;
+    .shell {{ position: relative; z-index: 1; width: min(100%, 1440px); min-width: 0; margin: 0 auto; padding: 32px 24px 48px;
       font-variant-numeric: tabular-nums; }}
     header {{ display: flex; justify-content: space-between; align-items: flex-end; gap: 24px; margin-bottom: 24px;
       font-variant-numeric: tabular-nums; }}
@@ -14584,6 +14799,19 @@ def render_dashboard(
     .warnings {{ border-top: 1px solid var(--border); color: var(--focus); font-size: 11px; margin: 10px 0 0; padding: 9px 0 0 16px; }}
     .private-note {{ color: var(--focus); font-size: 11px; margin: 10px 0 0; }}
     footer {{ border-top: 1px solid var(--border); color: var(--text-secondary); font-size: 12px; margin-top: 34px; padding-top: 16px; }}
+    @supports (background: color-mix(in srgb, var(--surface) 86%, transparent)) {{
+      .private-session-banner, .market-events-details, .summary-card, .sector-card,
+      .disclaimer, .key-headlines li, .portfolio-panel, .market-chart-card,
+      .analysis-panel, .stock-card, .recommendation-panel, .market-events li,
+      .chat-message-assistant {{
+        background: color-mix(in srgb, var(--surface) 86%, transparent);
+      }}
+      .section-nav {{ background: color-mix(in srgb, var(--bg) 86%, transparent); }}
+      .section-nav, .summary-card, .portfolio-panel, .market-chart-card, .analysis-panel {{
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+      }}
+    }}
     @media (max-width: 720px) {{ .shell {{ padding: 24px 16px 40px; }} header {{ display: block; }}
       .updated {{ text-align: left; margin-top: 12px; }} .vix-indicator {{ width: fit-content; margin-top: 12px; }}
       .section-nav {{ margin: 0 -3px 16px; }}
@@ -14627,6 +14855,7 @@ def render_dashboard(
   </style>
 </head>
 <body>
+  <canvas id="liquid-bg" aria-hidden="true"></canvas>
   <a class="skip-link" href="#main-content">Saltar al contenido principal</a>
   <main id="main-content" class="shell">
     <header>
@@ -14869,6 +15098,7 @@ def render_dashboard(
 <script type="application/json" id="chat-config">{chat_config_json}</script>
 <script type="application/json" id="live-quotes-config">{live_quotes_config_json}</script>
 {google_identity_script}
+{LIQUID_BG_SCRIPT}
 {SORT_SCRIPT}
 {SECTION_NAV_SCRIPT}
 {PORTFOLIO_SCRIPT}

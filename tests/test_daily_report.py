@@ -3954,6 +3954,45 @@ class SentimentTests(unittest.TestCase):
         self.assertIn("d3.scaleThreshold().domain(scale.thresholds).range(scale.colors)", html)
         self.assertIn('<option value="YTD">YTD</option>', html)
 
+    def test_dashboard_includes_safe_reduced_motion_liquid_webgl_background(self):
+        html = render_dashboard([])
+        public_html = render_dashboard([], private_view=False)
+
+        self.assertIn(
+            '<body>\n  <canvas id="liquid-bg" aria-hidden="true"></canvas>',
+            html,
+        )
+        self.assertIn(
+            '<body>\n  <canvas id="liquid-bg" aria-hidden="true"></canvas>',
+            public_html,
+        )
+        self.assertLess(
+            html.find('<canvas id="liquid-bg"'),
+            html.find('<a class="skip-link"'),
+        )
+        self.assertIn(
+            "#liquid-bg { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0;",
+            html,
+        )
+        self.assertIn("body { width: 100%; min-width: 0; margin: 0; background: transparent;", html)
+        self.assertIn(".shell { position: relative; z-index: 1;", html)
+        self.assertIn("float t = u_time * 0.25;", html)
+        self.assertIn("d = smin(d, length(uv - vec2(sin(t * 0.9)", html)
+        self.assertIn("vec3 bg   = vec3(0.031, 0.035, 0.045);", html)
+        self.assertIn("vec3 core = vec3(0.062, 0.090, 0.145);", html)
+        self.assertIn("vec3 glow = vec3(0.240, 0.335, 0.480);", html)
+        self.assertIn("float rim = exp(d * 13.0) * inside;", html)
+        self.assertIn("glow * rim * 0.62", html)
+        self.assertIn("gl.getShaderParameter(shader, gl.COMPILE_STATUS)", html)
+        self.assertIn("gl.getProgramParameter(program, gl.LINK_STATUS)", html)
+        self.assertIn("document.documentElement.style.backgroundColor = '#08090c';", html)
+        self.assertIn("Math.min(window.devicePixelRatio || 1, 1.5)", html)
+        self.assertIn(
+            "window.matchMedia('(prefers-reduced-motion: reduce)')",
+            html,
+        )
+        self.assertIn("document.addEventListener('visibilitychange', syncMotion)", html)
+
     @patch("daily_report.yf.download", return_value=pd.DataFrame())
     def test_portfolio_heatmap_uses_watchlist_daily_return_and_purchase_return_for_max(
         self, _download_mock
