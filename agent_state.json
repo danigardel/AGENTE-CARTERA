@@ -1,1 +1,1 @@
-{"date": "2026-12-07", "alerts": {}, "dip_candidates": {}, "floor_alerts_today": {}, "rotation_alerts": {}, "sell_alerts": {}}
+{"date": "2026-12-07", "alerts": {}, "dip_candidates": {"SMSN.IL": {"last_score": 4, "sent_at": "2026-12-07T07:30:56.519683+01:00"}, "LU2.SG": {"last_score": 3, "sent_at": "2026-12-07T07:30:56.519683+01:00"}, "N14.SG": {"last_score": 3, "sent_at": "2026-12-07T07:30:56.519683+01:00"}}, "floor_alerts_today": {}, "rotation_alerts": {}, "sell_alerts": {}}
