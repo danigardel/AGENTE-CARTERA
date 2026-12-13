@@ -1,1 +1,1 @@
-{"date": "2026-12-13", "alerts": {}, "dip_candidates": {}, "floor_alerts_today": {}, "rotation_alerts": {}, "sell_alerts": {}, "last_manual_shot_quincena": "2026-12-01"}
+{"date": "2026-12-13", "alerts": {}, "dip_candidates": {"GOS.SG": {"last_score": 3, "sent_at": "2026-12-13T17:01:10.207070+01:00"}, "LU2.SG": {"last_score": 3, "sent_at": "2026-12-13T17:01:10.207070+01:00"}}, "floor_alerts_today": {}, "rotation_alerts": {}, "sell_alerts": {}, "last_manual_shot_quincena": "2026-12-01"}
