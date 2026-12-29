@@ -924,6 +924,7 @@ def run_agent(
         portfolio,
         now_utc=now.astimezone(timezone.utc),
         send_telegram=True,
+        require_market_open=True,
         deterministic_signals={
             "dip_candidates": dip_candidates,
             "price_floors": floor_statuses,

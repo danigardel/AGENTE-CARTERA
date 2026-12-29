@@ -7,6 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -49,8 +50,10 @@ from daily_report import (
     TIMEZONE,
     AI_EXCLUDED_PORTFOLIO_TICKERS,
     _last_good_analysis_for_dashboard,
+    _latest_gemini_target,
     _mentions_ai_excluded_position,
     _model_pool_allows_fallback,
+    _next_gemini_target,
     _market_session_series,
     _parse_azvalor_nav_xml,
     _portfolio_calendar_returns,
@@ -133,6 +136,8 @@ from daily_report import (
     render_dashboard,
     translate_headline,
     fetch_ls_intraday_and_quote,
+    is_ls_market_open,
+    ls_market_holidays,
     LS_INSTRUMENTS_BY_TICKER,
     main,
 )
@@ -7187,7 +7192,7 @@ class SentimentTests(unittest.TestCase):
 
     def test_gemini_cache_schedule_uses_local_midnight_and_evening_milestones(self):
         cached_data = {
-            "timestamp": datetime(2026, 10, 6, 0, 0, tzinfo=TIMEZONE).isoformat(),
+            "timestamp": datetime(2026, 10, 5, 21, 0, tzinfo=TIMEZONE).isoformat(),
             "portfolio_assessment": "Análisis almacenado.",
             "diversification": "Diversificación almacenada.",
             "recommended_changes": "Sin cambios.",
@@ -7200,6 +7205,19 @@ class SentimentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_path = Path(temp_dir) / "gemini_cache.json"
             cache_path.write_text(json.dumps(cached_data), encoding="utf-8")
+            before_nine_am_fresh = _read_gemini_cache(
+                cache_path,
+                datetime(2026, 10, 6, 7, 30, tzinfo=TIMEZONE),
+            )
+
+            cached_data["timestamp"] = datetime(
+                2026, 10, 5, 20, 59, 59, tzinfo=TIMEZONE
+            ).isoformat()
+            cache_path.write_text(json.dumps(cached_data), encoding="utf-8")
+            before_nine_am_expired = _read_gemini_cache(
+                cache_path,
+                datetime(2026, 10, 6, 7, 30, tzinfo=TIMEZONE),
+            )
 
             cached_data["timestamp"] = datetime(
                 2026, 10, 6, 9, 0, tzinfo=TIMEZONE
@@ -7210,14 +7228,6 @@ class SentimentTests(unittest.TestCase):
                 datetime(2026, 10, 6, 9, 0, tzinfo=TIMEZONE),
             )
 
-            cached_data["timestamp"] = datetime(
-                2026, 10, 6, 0, 0, tzinfo=TIMEZONE
-            ).isoformat()
-            cache_path.write_text(json.dumps(cached_data), encoding="utf-8")
-            before_nine_am = _read_gemini_cache(
-                cache_path,
-                datetime(2026, 10, 6, 7, 30, tzinfo=TIMEZONE),
-            )
             cached_data["timestamp"] = datetime(
                 2026, 10, 6, 21, 0, tzinfo=TIMEZONE
             ).isoformat()
@@ -7236,10 +7246,297 @@ class SentimentTests(unittest.TestCase):
                 datetime(2026, 10, 6, 23, 50, tzinfo=TIMEZONE),
             )
 
+        self.assertIsNotNone(before_nine_am_fresh)
+        self.assertIsNone(before_nine_am_expired)
         self.assertIsNotNone(exactly_at_nine)
-        self.assertIsNotNone(before_nine_am)
         self.assertIsNotNone(at_2350)
         self.assertIsNone(just_before_nine_pm)
+
+    def test_ls_market_holidays_computes_easter_fixed_and_extra_dates(self):
+        with patch.dict("os.environ", {"LS_EXTRA_CLOSED_DATES": ""}, clear=False):
+            holidays_2026 = ls_market_holidays(2026)
+            holidays_2027 = ls_market_holidays(2027)
+
+        self.assertEqual(
+            holidays_2026,
+            {
+                date(2026, 1, 1),
+                date(2026, 4, 3),
+                date(2026, 4, 6),
+                date(2026, 5, 1),
+                date(2026, 12, 24),
+                date(2026, 12, 25),
+                date(2026, 12, 26),
+                date(2026, 12, 31),
+            },
+        )
+        self.assertIn(date(2027, 3, 26), holidays_2027)
+        self.assertIn(date(2027, 3, 29), holidays_2027)
+
+        with (
+            patch.dict(
+                "os.environ",
+                {"LS_EXTRA_CLOSED_DATES": "2026-10-03, invalid-date, 2027-06-01"},
+                clear=False,
+            ),
+            self.assertLogs(level="WARNING") as captured_logs,
+        ):
+            extra_2026 = ls_market_holidays(2026)
+
+        self.assertIn(date(2026, 10, 3), extra_2026)
+        self.assertNotIn(date(2027, 6, 1), extra_2026)
+        self.assertTrue(
+            any("invalid-date" in entry for entry in captured_logs.output)
+        )
+
+    def test_is_ls_market_open_detects_closed_weekends_holidays_hours_and_us_only_fallback(
+        self,
+    ):
+        berlin_tz = ZoneInfo("Europe/Berlin")
+        ls_today = datetime(2026, 10, 26, 12, 0, tzinfo=berlin_tz)
+        with patch.dict(
+            "os.environ",
+            {"LS_EXTRA_CLOSED_DATES": "2026-10-28"},
+            clear=False,
+        ):
+            for closed_dt in (
+                datetime(2026, 10, 24, 12, 0, tzinfo=berlin_tz),  # sábado
+                datetime(2026, 10, 25, 12, 0, tzinfo=berlin_tz),  # domingo
+                datetime(2026, 4, 3, 12, 0, tzinfo=berlin_tz),    # Viernes Santo
+                datetime(2026, 5, 1, 12, 0, tzinfo=berlin_tz),    # 1 mayo
+                datetime(2026, 12, 24, 12, 0, tzinfo=berlin_tz),  # Nochebuena
+                datetime(2026, 10, 28, 12, 0, tzinfo=berlin_tz),  # extra
+                datetime(2026, 10, 26, 7, 29, tzinfo=berlin_tz),  # antes apertura
+                datetime(2026, 10, 26, 23, 1, tzinfo=berlin_tz), # tras cierre
+            ):
+                is_open, reason = is_ls_market_open(closed_dt)
+                self.assertFalse(is_open, f"Esperado cerrado para {closed_dt}")
+                self.assertTrue(reason)
+
+        # Día laborable con solo fallback USA y ETF europeo desactualizado
+        us_fallback_reports = [
+            StockReport(
+                Company("NVIDIA", "NVD.SG", "NVDA", ls_id=43763),
+                quote=Quote(
+                    current_price_eur=100.0,
+                    market_date=date(2026, 10, 26),
+                    intraday_series=[],
+                ),
+            ),
+            StockReport(
+                Company("Core MSCI World", "EUNL.DE", instrument_type="etf"),
+                quote=Quote(
+                    current_price_eur=95.0,
+                    market_date=date(2026, 10, 23),
+                ),
+            ),
+        ]
+        is_open, reason = is_ls_market_open(
+            datetime(2026, 10, 26, 16, 0, tzinfo=berlin_tz),
+            us_fallback_reports,
+        )
+        self.assertFalse(is_open)
+        self.assertIn("Lang & Schwarz", reason)
+
+        # Velas L&S presentes pero del día anterior -> cerrado
+        stale_ls_reports = [
+            StockReport(
+                Company("NVIDIA", "NVD.SG", "NVDA", ls_id=43763),
+                quote=Quote(
+                    current_price_eur=100.0,
+                    market_date=date(2026, 10, 23),
+                    intraday_series=[
+                        (datetime(2026, 10, 23, 22, 55, tzinfo=berlin_tz), 100.0)
+                    ],
+                ),
+            ),
+        ]
+        is_open, _ = is_ls_market_open(ls_today, stale_ls_reports)
+        self.assertFalse(is_open)
+
+    def test_is_ls_market_open_accepts_live_ls_candles_and_european_fallback(self):
+        berlin_tz = ZoneInfo("Europe/Berlin")
+        today_candle = [
+            (datetime(2026, 10, 26, 10, 0, tzinfo=berlin_tz), 110.0)
+        ]
+        live_ls_reports = [
+            StockReport(
+                Company("NVIDIA", "NVD.SG", "NVDA", ls_id=43763),
+                quote=Quote(
+                    current_price_eur=110.0,
+                    market_date=date(2026, 10, 26),
+                    intraday_series=today_candle,
+                ),
+            ),
+        ]
+        for hour, minute in ((7, 30), (12, 0), (23, 0)):
+            now = datetime(2026, 10, 26, hour, minute, tzinfo=berlin_tz)
+            self.assertEqual(
+                is_ls_market_open(now, live_ls_reports),
+                (True, "sesión abierta"),
+            )
+
+        # Caída de ls-tc.de (sin velas L&S) pero ETF europeo con market_date de hoy
+        european_fallback_reports = [
+            StockReport(
+                Company("NVIDIA", "NVD.SG", "NVDA", ls_id=43763),
+                quote=Quote(current_price_eur=110.0, intraday_series=[]),
+            ),
+            StockReport(
+                Company("Core MSCI World", "EUNL.DE", instrument_type="etf"),
+                quote=Quote(
+                    current_price_eur=96.0,
+                    market_date=date(2026, 10, 26),
+                ),
+            ),
+        ]
+        self.assertEqual(
+            is_ls_market_open(
+                datetime(2026, 10, 26, 12, 0, tzinfo=berlin_tz),
+                european_fallback_reports,
+            ),
+            (True, "sesión abierta"),
+        )
+
+    @patch("daily_report.send_telegram_alert")
+    @patch("daily_report.requests.post")
+    def test_analyze_portfolio_skips_ai_and_telegram_when_ls_market_closed_and_preserves_cache(
+        self,
+        post_mock,
+        telegram_mock,
+    ):
+        berlin_tz = ZoneInfo("Europe/Berlin")
+        valid_cache = {
+            "timestamp": datetime(2026, 10, 23, 21, 0, tzinfo=berlin_tz)
+            .astimezone(timezone.utc)
+            .isoformat(),
+            "prompt_version": AI_ANALYSIS_PROMPT_VERSION,
+            "portfolio_assessment": "Último análisis válido.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "position_analysis": [],
+            "top_buys": [],
+            "external_ideas": [],
+            "sell_candidates": [],
+            "market_context": "Cierre semanal.",
+            "risks": [],
+            "warning": None,
+            "action_signal": "HOLD",
+            "telegram_summary": "Sin cambios.",
+            "provider_used": "gemini",
+            "model_used": "gemini-helium",
+        }
+        closed_times = (
+            datetime(2026, 10, 24, 12, 0, tzinfo=berlin_tz),  # sábado
+            datetime(2026, 5, 1, 12, 0, tzinfo=berlin_tz),    # festivo
+            datetime(2026, 10, 26, 23, 30, tzinfo=berlin_tz), # noche
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            cache_path = Path(temp_dir) / "gemini_cache.json"
+            original_content = json.dumps(valid_cache)
+            cache_path.write_text(original_content, encoding="utf-8")
+
+            for closed_dt in closed_times:
+                with (
+                    patch.dict("os.environ", {"ALLOW_CLOSED_MARKET_AI": "false"}),
+                    self.assertLogs(level="INFO") as captured_logs,
+                ):
+                    analysis = analyze_portfolio(
+                        [],
+                        [],
+                        api_key="test-key",
+                        cache_path=cache_path,
+                        now_utc=closed_dt.astimezone(timezone.utc),
+                        send_telegram=True,
+                        require_market_open=True,
+                    )
+                self.assertEqual(
+                    analysis.portfolio_assessment,
+                    "Último análisis válido.",
+                )
+                self.assertEqual(
+                    cache_path.read_text(encoding="utf-8"),
+                    original_content,
+                )
+                self.assertTrue(
+                    any(
+                        "Mercado Lang & Schwarz cerrado" in entry
+                        for entry in captured_logs.output
+                    )
+                )
+
+            post_mock.assert_not_called()
+            telegram_mock.assert_not_called()
+
+            # Sin caché previa no crea archivo y devuelve aviso
+            empty_cache = Path(temp_dir) / "missing_cache.json"
+            with patch.dict("os.environ", {"ALLOW_CLOSED_MARKET_AI": "false"}):
+                no_cache_analysis = analyze_portfolio(
+                    [],
+                    [],
+                    api_key="test-key",
+                    cache_path=empty_cache,
+                    now_utc=closed_times[0].astimezone(timezone.utc),
+                    send_telegram=True,
+                    require_market_open=True,
+                )
+            self.assertFalse(empty_cache.exists())
+            self.assertIn("Mercado Lang & Schwarz cerrado", no_cache_analysis.warning)
+            post_mock.assert_not_called()
+            telegram_mock.assert_not_called()
+
+            # ALLOW_CLOSED_MARKET_AI=true permite saltarse el bloqueo
+            forced_result = {
+                "portfolio_assessment": "Análisis forzado.",
+                "diversification": "Diversificada.",
+                "recommended_changes": "Mantener.",
+                "top_buys": [],
+                "sell_candidates": [],
+                "market_context": "Prueba manual.",
+                "risks": [],
+            }
+            post_mock.return_value = SimpleNamespace(
+                raise_for_status=lambda: None,
+                json=lambda: {
+                    "candidates": [
+                        {"content": {"parts": [{"text": json.dumps(forced_result)}]}}
+                    ]
+                },
+            )
+            with patch.dict("os.environ", {"ALLOW_CLOSED_MARKET_AI": "true"}):
+                forced = analyze_portfolio(
+                    [],
+                    [],
+                    api_key="test-key",
+                    cache_path=empty_cache,
+                    now_utc=closed_times[0].astimezone(timezone.utc),
+                    send_telegram=True,
+                    require_market_open=True,
+                )
+            self.assertEqual(forced.portfolio_assessment, "Análisis forzado.")
+            post_mock.assert_called_once()
+            telegram_mock.assert_called_once()
+
+    def test_latest_and_next_gemini_target_handle_early_morning_and_late_evening(self):
+        for hour, minute in ((0, 0), (7, 30), (8, 59)):
+            self.assertEqual(
+                _latest_gemini_target(
+                    datetime(2026, 10, 6, hour, minute, tzinfo=TIMEZONE)
+                ),
+                datetime(2026, 10, 5, 21, 0, tzinfo=TIMEZONE),
+            )
+        self.assertEqual(
+            _latest_gemini_target(datetime(2026, 10, 6, 9, 0, tzinfo=TIMEZONE)),
+            datetime(2026, 10, 6, 9, 0, tzinfo=TIMEZONE),
+        )
+        self.assertEqual(
+            _next_gemini_target(datetime(2026, 10, 6, 21, 5, tzinfo=TIMEZONE)),
+            datetime(2026, 10, 7, 9, 0, tzinfo=TIMEZONE),
+        )
+        self.assertEqual(
+            _next_gemini_target(datetime(2026, 10, 6, 7, 30, tzinfo=TIMEZONE)),
+            datetime(2026, 10, 6, 9, 0, tzinfo=TIMEZONE),
+        )
 
     @patch("daily_report.requests.post")
     def test_analyze_portfolio_refreshes_expired_cache_and_persists_success(self, post_mock):

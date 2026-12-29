@@ -17,6 +17,7 @@ from agent import (
     send_price_alerts,
 )
 from daily_report import (
+    AI_ANALYSIS_PROMPT_VERSION,
     Company,
     PortfolioAsset,
     PortfolioAnalysis,
@@ -516,6 +517,7 @@ class AutonomousAgentTests(unittest.TestCase):
 
         alert_mock.assert_called_once()
         analysis_mock.assert_called_once()
+        self.assertTrue(analysis_mock.call_args.kwargs["require_market_open"])
         self.assertIn("FRESH", state["alerts"])
         self.assertEqual(state["alerts"]["FRESH"]["last_alerted_pct"], -3.0)
         self.assertNotIn("last_drop_pct", state["alerts"]["FRESH"])
@@ -762,6 +764,67 @@ class AutonomousAgentTests(unittest.TestCase):
         self.assertEqual(state["floor_alerts_today"], {})
         self.assertEqual(state["last_manual_shot_quincena"], "2026-10-16")
         self.assertEqual(state["alerts"], {})
+
+    @patch("daily_report.send_telegram_alert")
+    @patch("daily_report.requests.post")
+    @patch("agent.collect_chart_data", return_value=SimpleNamespace(
+        risk_metrics={},
+        portfolio_calendar_returns={},
+    ))
+    @patch("agent.fetch_portfolio", return_value=[])
+    @patch("agent.collect_reports", return_value=[])
+    @patch("agent.enrich_reports_with_rsi14")
+    def test_run_agent_skips_ai_and_telegram_when_ls_market_is_closed(
+        self,
+        _rsi_mock,
+        _reports_mock,
+        _portfolio_mock,
+        _chart_mock,
+        post_mock,
+        telegram_mock,
+    ):
+        saturday = datetime(2026, 10, 24, 12, 0, tzinfo=TIMEZONE)
+        valid_cache = {
+            "timestamp": datetime(2026, 10, 23, 21, 0, tzinfo=TIMEZONE).isoformat(),
+            "prompt_version": AI_ANALYSIS_PROMPT_VERSION,
+            "portfolio_assessment": "Análisis del viernes.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "position_analysis": [],
+            "top_buys": [],
+            "external_ideas": [],
+            "sell_candidates": [],
+            "market_context": "Cierre semanal.",
+            "risks": [],
+            "warning": None,
+            "action_signal": "HOLD",
+            "telegram_summary": "Sin cambios.",
+            "provider_used": "gemini",
+            "model_used": "gemini-helium",
+        }
+        original_content = json.dumps(valid_cache)
+        with TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            cache_path = root / "gemini_cache.json"
+            cache_path.write_text(original_content, encoding="utf-8")
+            with (
+                patch("agent.PORTFOLIO_ACTIVITY_FILE", root / "missing.json"),
+                patch(
+                    "agent.PORTFOLIO",
+                    (PortfolioAsset("Example", "EX", 1, 100, "EUR"),),
+                ),
+                patch("daily_report.GEMINI_CACHE_FILE", cache_path),
+                patch.dict(
+                    "os.environ",
+                    {"PORTFOLIO_TRANSACTIONS_CSV": "", "ALLOW_CLOSED_MARKET_AI": "false"},
+                    clear=False,
+                ),
+            ):
+                run_agent(now=saturday, state_path=root / "agent_state.json")
+            self.assertEqual(cache_path.read_text(encoding="utf-8"), original_content)
+
+        post_mock.assert_not_called()
+        telegram_mock.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

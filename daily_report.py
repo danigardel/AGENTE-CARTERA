@@ -112,7 +112,7 @@ MACRO_FEEDS = (
     ("Bloomberg Markets", "https://feeds.bloomberg.com/markets/news.rss"),
     ("Investing.com España", "https://es.investing.com/rss/news.rss"),
 )
-TARGET_HOURS = (0, 9, 12, 15, 18, 21)
+TARGET_HOURS = (9, 12, 15, 18, 21)
 AI_ANALYSIS_PROMPT_VERSION = 12
 BUY_THE_DIP_SCORE_THRESHOLD = 3
 ROTATION_MIN_CALENDAR_RETURN_PCT = 100.0
@@ -148,6 +148,9 @@ LIVE_QUOTES_POLL_INTERVAL_MS = 15_000
 LIVE_QUOTES_MAX_TICKERS_PER_REQUEST = 10
 LS_QUOTE_URL = "https://www.ls-tc.de/_rpc/json/instrument/chart/dataForInstrument"
 LS_TIMEZONE = ZoneInfo("Europe/Berlin")
+LS_SESSION_OPEN = datetime_time(7, 30)
+LS_SESSION_CLOSE = datetime_time(23, 0)
+EUROPEAN_EXCHANGE_SUFFIXES = (".DE", ".SG", ".F", ".MC", ".PA", ".AS", ".MI")
 LS_CONCURRENT_REQUESTS = threading.BoundedSemaphore(3)
 LS_SESSION_LOCAL = threading.local()
 _alert_drop_value = os.getenv("ALERT_DROP_PCT") or "2"
@@ -2190,6 +2193,112 @@ def fetch_ls_intraday_and_quote(
         fx_rate=1.0,
         intraday_series=valid_points,
     )
+
+
+def _easter_sunday(year: int) -> date:
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def ls_market_holidays(year: int) -> set[date]:
+    easter = _easter_sunday(year)
+    holidays = {
+        date(year, 1, 1),
+        easter - timedelta(days=2),
+        easter + timedelta(days=1),
+        date(year, 5, 1),
+        date(year, 12, 24),
+        date(year, 12, 25),
+        date(year, 12, 26),
+        date(year, 12, 31),
+    }
+    raw_extra = os.getenv("LS_EXTRA_CLOSED_DATES", "")
+    for token in raw_extra.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", item):
+            logging.warning("Fecha inválida en LS_EXTRA_CLOSED_DATES ignorada: %s", item)
+            continue
+        try:
+            parsed = date.fromisoformat(item)
+        except ValueError:
+            logging.warning("Fecha inválida en LS_EXTRA_CLOSED_DATES ignorada: %s", item)
+            continue
+        if parsed.year == year:
+            holidays.add(parsed)
+    return holidays
+
+
+def _is_pure_european_company(company: Company) -> bool:
+    return (
+        company.primary_ticker is None
+        and isinstance(company.ticker, str)
+        and company.ticker.upper().endswith(EUROPEAN_EXCHANGE_SUFFIXES)
+    )
+
+
+def _timestamp_berlin_date(timestamp: datetime) -> date:
+    if timestamp.tzinfo is not None and timestamp.utcoffset() is not None:
+        return timestamp.astimezone(LS_TIMEZONE).date()
+    return timestamp.date()
+
+
+def is_ls_market_open(
+    now: datetime,
+    reports: Sequence[StockReport] | None = None,
+) -> tuple[bool, str]:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now debe incluir una zona horaria")
+    berlin_now = now.astimezone(LS_TIMEZONE)
+    if berlin_now.weekday() >= 5:
+        return False, "fin de semana"
+    if berlin_now.date() in ls_market_holidays(berlin_now.year):
+        return False, f"festivo bursátil ({berlin_now.date().isoformat()})"
+    if not (LS_SESSION_OPEN <= berlin_now.time() <= LS_SESSION_CLOSE):
+        return (
+            False,
+            f"fuera de horario L&S ({berlin_now.strftime('%H:%M')} Europe/Berlin)",
+        )
+    if reports:
+        today_berlin = berlin_now.date()
+        ls_reports = [report for report in reports if report.company.ls_id is not None]
+        european_reports = [
+            report for report in reports if _is_pure_european_company(report.company)
+        ]
+        if ls_reports or european_reports:
+            has_ls_today = any(
+                report.quote.intraday_series
+                and _timestamp_berlin_date(report.quote.intraday_series[-1][0])
+                == today_berlin
+                for report in ls_reports
+            )
+            if has_ls_today:
+                return True, "sesión abierta"
+            any_ls_intraday = any(bool(report.quote.intraday_series) for report in ls_reports)
+            has_european_today = not any_ls_intraday and any(
+                report.quote.market_date == today_berlin for report in european_reports
+            )
+            if has_european_today:
+                return True, "sesión abierta"
+            return (
+                False,
+                "sin cotizaciones intradía de hoy en Lang & Schwarz / mercados europeos",
+            )
+    return True, "sesión abierta"
 
 
 AZVALOR_NAV_URL = (
@@ -6413,13 +6522,7 @@ def _read_gemini_cache(
     if now_utc.tzinfo is None or now_utc.utcoffset() is None:
         raise ValueError("now_utc debe incluir una zona horaria")
     now_local = now_utc.astimezone(TIMEZONE)
-    latest_target_hour = max(hour for hour in TARGET_HOURS if hour <= now_local.hour)
-    latest_target = now_local.replace(
-        hour=latest_target_hour,
-        minute=0,
-        second=0,
-        microsecond=0,
-    )
+    latest_target = _latest_gemini_target(now_local)
 
     try:
         if cached_data is _CACHE_DATA_UNSET:
@@ -6756,6 +6859,23 @@ def _failure_response_with_stale_analysis(
     return analysis
 
 
+def _latest_gemini_target(now_local: datetime) -> datetime:
+    eligible_hours = [hour for hour in TARGET_HOURS if hour <= now_local.hour]
+    if eligible_hours:
+        return now_local.replace(
+            hour=max(eligible_hours),
+            minute=0,
+            second=0,
+            microsecond=0,
+        )
+    return (now_local - timedelta(days=1)).replace(
+        hour=max(TARGET_HOURS),
+        minute=0,
+        second=0,
+        microsecond=0,
+    )
+
+
 def _next_gemini_target(timestamp_local: datetime) -> datetime:
     next_hour = next(
         (hour for hour in TARGET_HOURS if hour > timestamp_local.hour),
@@ -6769,11 +6889,139 @@ def _next_gemini_target(timestamp_local: datetime) -> datetime:
             microsecond=0,
         )
     return (timestamp_local + timedelta(days=1)).replace(
-        hour=0,
+        hour=min(TARGET_HOURS),
         minute=0,
         second=0,
         microsecond=0,
     )
+
+
+def _last_valid_cached_analysis(
+    cache_path: Path,
+    cached_data: Any = _CACHE_DATA_UNSET,
+) -> PortfolioAnalysis | None:
+    try:
+        if cached_data is _CACHE_DATA_UNSET:
+            cached_data = _load_gemini_cache_data(cache_path)
+        if not isinstance(cached_data, dict):
+            return None
+        failure_warning = cached_data.get("warning") or cached_data.get("failure_warning")
+        if failure_warning is not None:
+            last_good = cached_data.get("last_good_analysis")
+            if not isinstance(last_good, dict):
+                return None
+            if (
+                "prompt_version" in last_good
+                and last_good.get("prompt_version") != AI_ANALYSIS_PROMPT_VERSION
+            ):
+                return None
+            stale = _stale_analysis_from_cache(
+                {
+                    "last_good_analysis": last_good,
+                    "timestamp": cached_data.get("timestamp"),
+                },
+                str(failure_warning),
+            )
+            return stale if stale.is_stale else None
+        if (
+            "prompt_version" in cached_data
+            and cached_data.get("prompt_version") != AI_ANALYSIS_PROMPT_VERSION
+        ):
+            return None
+        last_updated = cached_data.get("last_updated_utc") or cached_data.get("timestamp")
+        if not isinstance(last_updated, str):
+            return None
+        parsed_updated = datetime.fromisoformat(last_updated)
+        if parsed_updated.tzinfo is None or parsed_updated.utcoffset() is None:
+            return None
+        analysis = PortfolioAnalysis(
+            portfolio_assessment=cached_data.get("portfolio_assessment"),
+            diversification=cached_data.get("diversification"),
+            recommended_changes=cached_data.get("recommended_changes"),
+            position_analysis=cached_data.get("position_analysis", []),
+            top_buys=cached_data.get("top_buys", []),
+            external_ideas=cached_data.get("external_ideas", []),
+            sell_candidates=cached_data.get("sell_candidates", []),
+            market_context=cached_data.get("market_context"),
+            risks=cached_data.get("risks", []),
+            last_updated_utc=parsed_updated.astimezone(timezone.utc).isoformat(),
+            action_signal=cached_data.get("action_signal", "HOLD"),
+            telegram_summary=cached_data.get("telegram_summary", ""),
+            provider_used=cached_data.get("provider_used"),
+            model_used=cached_data.get("model_used"),
+        )
+        if (
+            not all(
+                isinstance(value, str)
+                for value in (
+                    analysis.portfolio_assessment,
+                    analysis.diversification,
+                    analysis.recommended_changes,
+                    analysis.market_context,
+                )
+            )
+            or not all(
+                isinstance(items, list)
+                for items in (
+                    analysis.position_analysis,
+                    analysis.top_buys,
+                    analysis.external_ideas,
+                    analysis.sell_candidates,
+                    analysis.risks,
+                )
+            )
+            or any(
+                not isinstance(item, dict)
+                or any(
+                    not isinstance(item.get(key), str)
+                    for key in ("ticker", "name", "action", "reason")
+                )
+                or item.get("action") not in {"MANTENER", "COMPRAR", "VENDER"}
+                for item in analysis.position_analysis
+            )
+            or any(
+                not isinstance(item, dict)
+                or any(
+                    not isinstance(item.get(key), str)
+                    for key in ("ticker", "name", "reason")
+                )
+                for items in (analysis.top_buys, analysis.sell_candidates)
+                for item in items
+            )
+            or any(
+                not isinstance(item, dict)
+                or any(
+                    not isinstance(item.get(key), str)
+                    for key in ("category", "examples", "reason")
+                )
+                for item in analysis.external_ideas
+            )
+            or any(not isinstance(item, str) for item in analysis.risks)
+            or not isinstance(analysis.action_signal, str)
+            or analysis.action_signal
+            not in {"HOLD", "WATCH", "REBALANCE", "RISK_ALERT"}
+            or not isinstance(analysis.telegram_summary, str)
+            or (
+                analysis.provider_used is not None
+                and not isinstance(analysis.provider_used, str)
+            )
+            or (
+                analysis.model_used is not None
+                and not isinstance(analysis.model_used, str)
+            )
+        ):
+            return None
+        return analysis
+    except (
+        FileNotFoundError,
+        OSError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+        KeyError,
+        AttributeError,
+    ):
+        return None
 
 
 def _write_gemini_cache(
@@ -7952,11 +8200,28 @@ def analyze_portfolio(
     cache_path: Path | None = None,
     now_utc: datetime | None = None,
     send_telegram: bool = True,
+    require_market_open: bool = False,
     deterministic_signals: dict[str, Any] | None = None,
 ) -> PortfolioAnalysis:
     analysis = PortfolioAnalysis()
     cache_path = cache_path or GEMINI_CACHE_FILE
     now_utc = now_utc or datetime.now(timezone.utc)
+    allow_closed_market = (
+        os.getenv("ALLOW_CLOSED_MARKET_AI", "").strip().lower() == "true"
+    )
+    if require_market_open and not allow_closed_market:
+        market_open, reason = is_ls_market_open(now_utc, reports)
+        if not market_open:
+            logging.info(
+                "Mercado Lang & Schwarz cerrado (%s); se omite consulta IA y envío por Telegram.",
+                reason,
+            )
+            preserved = _last_valid_cached_analysis(cache_path)
+            if preserved is not None:
+                return preserved
+            return PortfolioAnalysis(
+                warning=f"Mercado Lang & Schwarz cerrado ({reason}); análisis IA omitido."
+            )
     analysis_portfolio = [
         position
         for position in portfolio

@@ -67,9 +67,19 @@ pero pueden retrasarse, cambiar o no estar disponibles.
 [`agent.py`](./agent.py) es un proceso separado del generador HTML. En cada
 ejecución examina eventos de la cartera, prepara el análisis IA cuando
 corresponde, conserva la última respuesta válida y envía la narrativa solo
-después de generarla correctamente. Sus alertas deterministas de precios son
-independientes y se envían en texto plano; no usan el formato HTML del bot de
-análisis IA. El agente no ejecuta órdenes.
+después de generarla correctamente. El análisis IA y su envío por Telegram se
+sincronizan con el horario de sesión abierta de Lang & Schwarz Exchange (Trade
+Republic): lunes a viernes de `07:30` a `23:00` (`Europe/Berlin`), excluyendo
+fines de semana, festivos bursátiles estándar (1 de enero, Viernes Santo, Lunes
+de Pascua, 1 de mayo, 24–26 de diciembre y 31 de diciembre, además de fechas
+adicionales opcionales en `LS_EXTRA_CLOSED_DATES`) y jornadas sin cotizaciones
+activas de L&S o mercados europeos. Los hitos horarios de renovación son
+`09:00, 12:00, 15:00, 18:00, 21:00`; fuera de sesión no se consulta a los
+proveedores IA, no se envía narrativa por Telegram y se conserva intacta la
+última caché válida (anulable puntualmente con `ALLOW_CLOSED_MARKET_AI=true`).
+Sus alertas deterministas de precios son independientes y se envían en texto
+plano; no usan el formato HTML del bot de análisis IA. El agente no ejecuta
+órdenes.
 
 [`ai_providers.py`](./ai_providers.py) y [`ai_config.json`](./ai_config.json)
 definen la selección y protección de proveedores. La cadena configurada es
@@ -210,7 +220,7 @@ el navegador.
 | GitHub Actions | `TELEGRAM_ALERTS_BOT_TOKEN`, `TELEGRAM_ALERTS_CHAT_ID` | Bot de alertas rápidas; si el par no está completo, `agent.py` usa el par principal. |
 | GitHub Actions | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Autenticación del workflow que publica el Worker; no son credenciales del navegador. |
 | Cloud Run (secretos previstos en Secret Manager) | `GEMINI_API_KEY`, `PORTFOLIO_ENCRYPTION_KEY` | Acceso a Gemini y descifrado de la instantánea privada; los enlaces efectivos son externos al repositorio. |
-| GitHub Actions Variables / entorno | `AI_PROVIDERS`, `OPENROUTER_MODEL`, `INVESTOR_PROFILE`, `ALERT_DROP_PCT` | Selección y parámetros no secretos del agente. |
+| GitHub Actions Variables / entorno | `AI_PROVIDERS`, `OPENROUTER_MODEL`, `INVESTOR_PROFILE`, `ALERT_DROP_PCT`, `LS_EXTRA_CLOSED_DATES`, `ALLOW_CLOSED_MARKET_AI` | Selección y parámetros no secretos del agente y del control de horario L&S. |
 | GitHub Actions Variables / entorno | `CHAT_API_URL`, `CHAT_GOOGLE_CLIENT_ID`, `LIVE_QUOTES_API_URL` | URLs e identificador OAuth público incorporados a la página durante su generación. |
 | Cloud Run | `CHAT_GOOGLE_CLIENT_ID`, `CHAT_ALLOWED_EMAIL`, `CHAT_ALLOWED_ORIGINS` | Verificación de identidad, autorización por correo y política CORS. |
 
