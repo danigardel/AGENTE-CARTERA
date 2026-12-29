@@ -70,6 +70,10 @@ from daily_report import (
     _alerts_today_for_market_data,
     _previous_analysis_memory,
     _analysis_inputs,
+    PROMPT_TEMPLATE,
+    collect_recent_portfolio_news,
+    _telegram_clean_text,
+    _telegram_bullets,
     _next_plan_window,
     limit_floor_manual_shots,
     _reduce_analysis_context,
@@ -3411,6 +3415,83 @@ class SentimentTests(unittest.TestCase):
 
         self.assertEqual(len(news), MAX_GEMINI_NEWS_ITEMS)
         self.assertEqual(fetch_mock.call_count, len(companies))
+
+    @patch("daily_report.fetch_headlines")
+    @patch("daily_report.fetch_financial_news")
+    def test_recent_portfolio_news_prioritizes_positions_and_previous_afternoon(
+        self,
+        yahoo_mock,
+        google_mock,
+    ):
+        reference = datetime(2026, 10, 12, 9, 30, tzinfo=TIMEZONE)
+        portfolio_company = Company("NVIDIA", "NVD.SG")
+        yahoo_mock.return_value = [
+            FinancialNewsItem(
+                ticker="NVD.SG",
+                company="NVIDIA",
+                title="NVIDIA results update",
+                summary="New guidance",
+                url="https://finance.yahoo.com/news/nvidia",
+                published=reference - timedelta(hours=18),
+            )
+        ]
+        google_mock.return_value = ([], None)
+
+        news = collect_recent_portfolio_news(
+            (portfolio_company,),
+            reference,
+            window_hours=48,
+        )
+
+        self.assertEqual(len(news), 1)
+        self.assertEqual(news[0].ticker, "NVD.SG")
+        self.assertGreater(news[0].published, reference - timedelta(hours=48))
+        yahoo_mock.assert_called_once()
+        self.assertEqual(yahoo_mock.call_args.kwargs["window_hours"], 48)
+
+    def test_analysis_inputs_round_daily_and_period_returns_to_two_decimals(self):
+        quote = Quote(
+            daily_change_pct=1.234567,
+            peg_ratio=0.8,
+        )
+        position = PortfolioPosition(
+            PortfolioAsset("Example", "EX", 1, 100, "EUR"),
+            returns_pct={"1D": -0.456789, "1M": 3.210987},
+            max_return_pct=12.345678,
+        )
+        report = StockReport(
+            Company("Example", "EX"),
+            quote=quote,
+        )
+
+        inputs = _analysis_inputs([report], [position])
+        row = inputs["portfolio"][0]
+
+        self.assertEqual(row["daily_change_pct"], 1.23)
+        self.assertEqual(row["returns_pct"]["1D"], -0.46)
+        self.assertEqual(row["returns_pct"]["1M"], 3.21)
+        self.assertEqual(row["max_return_pct"], 12.35)
+
+    def test_telegram_text_and_bullets_preserve_punctuation_and_percentages(self):
+        cleaned = _telegram_clean_text(
+            "[HECHO] NVIDIA sube 21,9 % sin cambios .",
+        )
+
+        self.assertNotIn(" .", cleaned)
+        self.assertIn("21,9 %", cleaned)
+        bullets = _telegram_bullets(
+            "NVIDIA sube 21,9 % después de resultados sólidos "
+            "y mantiene una tesis positiva pese a la volatilidad."
+        )
+        joined = "\n".join(bullets)
+        self.assertIn("21,9 %", joined)
+
+    def test_prompt_template_contains_concision_rounding_and_position_causality(self):
+        self.assertIn("2 decimales", PROMPT_TEMPLATE)
+        self.assertIn("+0,20 %", PROMPT_TEMPLATE)
+        self.assertIn("telegram_summary máximo 55 palabras", PROMPT_TEMPLATE)
+        self.assertIn("120–180 palabras", PROMPT_TEMPLATE)
+        self.assertIn("por qué hoy", PROMPT_TEMPLATE)
 
     @patch("daily_report.feedparser.parse")
     @patch("daily_report.requests.get")

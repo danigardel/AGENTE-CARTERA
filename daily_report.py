@@ -110,7 +110,7 @@ MACRO_FEEDS = (
     ("Investing.com España", "https://es.investing.com/rss/news.rss"),
 )
 TARGET_HOURS = (0, 9, 12, 15, 18, 21)
-AI_ANALYSIS_PROMPT_VERSION = 11
+AI_ANALYSIS_PROMPT_VERSION = 12
 BUY_THE_DIP_SCORE_THRESHOLD = 3
 ROTATION_MIN_CALENDAR_RETURN_PCT = 100.0
 ROTATION_MIN_SMA200_PREMIUM_PCT = 40.0
@@ -1090,8 +1090,15 @@ def fetch_headlines(
     company: Company,
     report_date: date,
     analyzer: SentimentIntensityAnalyzer,
+    *,
+    reference_time: datetime | None = None,
+    window_hours: int | None = None,
 ) -> tuple[list[Headline], str | None]:
-    query_date = report_date - timedelta(days=1)
+    query_date = (
+        (reference_time - timedelta(hours=window_hours)).date()
+        if reference_time is not None and window_hours is not None
+        else report_date - timedelta(days=1)
+    )
     query = f'"{company.name}" after:{query_date.isoformat()}'
     params = {
         "q": query,
@@ -1124,7 +1131,13 @@ def fetch_headlines(
         parsed_link = urlsplit(link)
         if parsed_link.scheme not in {"http", "https"} or not parsed_link.netloc:
             continue
-        if published is None or published.date() != report_date:
+        if published is None:
+            continue
+        if reference_time is not None and window_hours is not None:
+            cutoff = reference_time - timedelta(hours=window_hours)
+            if published < cutoff or published > reference_time:
+                continue
+        elif published.date() != report_date:
             continue
         seen_urls.add(link)
         source = (getattr(entry, "source", None) or {}).get("title", "Google News")
@@ -1143,6 +1156,9 @@ def fetch_headlines(
 def fetch_financial_news(
     company: Company,
     report_date: date,
+    *,
+    reference_time: datetime | None = None,
+    window_hours: int | None = None,
 ) -> list[FinancialNewsItem]:
     if not company.ticker:
         return []
@@ -1194,7 +1210,13 @@ def fetch_financial_news(
         except (OverflowError, OSError, TypeError, ValueError):
             continue
         link = str(getattr(entry, "link", "")).strip()
-        if not title or published is None or published.date() != report_date:
+        if published is None or not title:
+            continue
+        if reference_time is not None and window_hours is not None:
+            cutoff = reference_time - timedelta(hours=window_hours)
+            if published < cutoff or published > reference_time:
+                continue
+        elif published.date() != report_date:
             continue
         try:
             link_scheme = urlsplit(link).scheme
@@ -1244,6 +1266,79 @@ def collect_financial_news(
                 if len(news) == MAX_GEMINI_NEWS_ITEMS:
                     return news
     return news
+
+
+def collect_recent_portfolio_news(
+    companies: tuple[Company, ...],
+    reference_time: datetime,
+    *,
+    window_hours: int = 48,
+    max_items: int | None = None,
+) -> list[FinancialNewsItem]:
+    analyzer = SentimentIntensityAnalyzer()
+    recent_items: list[FinancialNewsItem] = []
+    seen: set[tuple[str, str]] = set()
+
+    def collect_company(company: Company) -> list[FinancialNewsItem]:
+        items: list[FinancialNewsItem] = []
+        yahoo_items = fetch_financial_news(
+            company,
+            reference_time.date(),
+            reference_time=reference_time,
+            window_hours=window_hours,
+        )
+        items.extend(yahoo_items)
+        time.sleep(0.12)
+        google_headlines, _status = fetch_headlines(
+            company,
+            reference_time.date(),
+            analyzer,
+            reference_time=reference_time,
+            window_hours=window_hours,
+        )
+        items.extend(
+            FinancialNewsItem(
+                ticker=company.ticker or "",
+                company=company.name,
+                title=item.title_es or item.title,
+                summary="",
+                url=item.url,
+                published=item.published,
+            )
+            for item in google_headlines
+        )
+        return items
+
+    workers = min(3, max(1, len(companies)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(collect_company, company)
+            for company in companies
+            if company.ticker
+        ]
+        for future in as_completed(futures):
+            try:
+                company_items = future.result()
+            except Exception as error:
+                logging.warning(
+                    "No se pudieron recoger noticias recientes de una posición: %s",
+                    type(error).__name__,
+                )
+                continue
+            for item in company_items:
+                normalized = unicodedata.normalize("NFKC", item.title).casefold()
+                normalized = " ".join(
+                    re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE).split()
+                )
+                key = (item.ticker.casefold(), normalized)
+                if not normalized or key in seen:
+                    continue
+                seen.add(key)
+                recent_items.append(item)
+
+    recent_items.sort(key=lambda item: item.published, reverse=True)
+    limit = max_items if max_items is not None else MAX_GEMINI_NEWS_ITEMS
+    return recent_items[:limit]
 
 
 def _clean_feed_text(value: Any) -> str:
@@ -1343,6 +1438,7 @@ def _read_bounded_web_response(response: Any) -> bytes:
 def _fetch_bing_news_verification(
     company: Company,
     existing_titles: Sequence[str],
+    reference_time: datetime | None = None,
 ) -> tuple[list[dict[str, str]], str]:
     url = "https://www.bing.com/news/search"
     query = (
@@ -1381,6 +1477,11 @@ def _fetch_bing_news_verification(
 
     headlines: list[dict[str, str]] = []
     seen_titles = list(existing_titles)
+    recent_cutoff = (
+        reference_time - timedelta(hours=72)
+        if reference_time is not None
+        else None
+    )
     for entry in entries:
         title = _clean_feed_text(getattr(entry, "title", ""))
         link = str(getattr(entry, "link", "")).strip()
@@ -1392,6 +1493,8 @@ def _fetch_bing_news_verification(
         if (
             not title
             or published is None
+            or (recent_cutoff is not None and published < recent_cutoff)
+            or (reference_time is not None and published > reference_time)
             or parsed_url.scheme not in {"http", "https"}
             or not parsed_url.netloc
             or _is_duplicate_headline(title, seen_titles)
@@ -1581,6 +1684,7 @@ def collect_web_verification(
     portfolio: list[PortfolioPosition],
     existing_news: list[FinancialNewsItem],
     dip_candidates: list[dict[str, Any]] | None = None,
+    reference_time: datetime | None = None,
 ) -> dict[str, Any]:
     reports_by_ticker = {
         report.company.ticker.casefold(): report
@@ -1684,6 +1788,7 @@ def collect_web_verification(
         headlines, news_status = _fetch_bing_news_verification(
             company,
             existing_titles_by_ticker.get(target["ticker"].casefold(), []),
+            reference_time,
         )
         quote = report.quote if report is not None else Quote()
         yahoo_metrics = {
@@ -1799,6 +1904,7 @@ def _fetch_macro_feed(
     source_name: str,
     url: str,
     report_date: date,
+    reference_time: datetime | None = None,
 ) -> list[GlobalMarketNews]:
     try:
         response = requests.get(
@@ -1832,7 +1938,13 @@ def _fetch_macro_feed(
         except (OverflowError, OSError, TypeError, ValueError):
             continue
         link = str(getattr(entry, "link", "")).strip()
-        if not title or published is None or published.date() != report_date:
+        if not title or published is None:
+            continue
+        if reference_time is not None:
+            cutoff = reference_time - timedelta(hours=36)
+            if published < cutoff or published > reference_time:
+                continue
+        elif published.date() != report_date:
             continue
         try:
             parsed_link = urlsplit(link)
@@ -1868,7 +1980,13 @@ def collect_market_radar(
     items: list[GlobalMarketNews] = []
     with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(MACRO_FEEDS))) as executor:
         futures = {
-            executor.submit(_fetch_macro_feed, source, url, report_date): (source, url)
+            executor.submit(
+                _fetch_macro_feed,
+                source,
+                url,
+                report_date,
+                reference_time,
+            ): (source, url)
             for source, url in MACRO_FEEDS
         }
         for future in as_completed(futures):
@@ -4942,6 +5060,16 @@ def _analysis_inputs(
             position.asset.name.casefold()
         )
         quote = report.quote if report else Quote()
+        returns_pct = {}
+        for period, period_value in position.returns_pct.items():
+            finite_period_value = _finite_float(period_value)
+            returns_pct[period] = (
+                round(finite_period_value, 2)
+                if finite_period_value is not None
+                else None
+            )
+        daily_change_pct = _finite_float(quote.daily_change_pct)
+        max_return_pct = _finite_float(position.max_return_pct)
         portfolio_data.append(
             {
                 "ticker": position.asset.ticker,
@@ -4952,15 +5080,23 @@ def _analysis_inputs(
                 "current_price_eur": position.prices_eur.get("Hoy"),
                 "current_value_eur": position.current_value_eur,
                 "prices_eur": position.prices_eur,
-                "returns_pct": position.returns_pct,
+                "returns_pct": returns_pct,
                 "max_profit_eur": position.max_profit_eur,
-                "max_return_pct": position.max_return_pct,
+                "max_return_pct": (
+                    round(max_return_pct, 2)
+                    if max_return_pct is not None
+                    else None
+                ),
                 "risk_zones": (
                     asdict(position.risk_zones)
                     if getattr(position, "risk_zones", None)
                     else None
                 ),
-                "daily_change_pct": quote.daily_change_pct,
+                "daily_change_pct": (
+                    round(daily_change_pct, 2)
+                    if daily_change_pct is not None
+                    else None
+                ),
                 "peg": quote.peg_ratio,
                 "pe": quote.pe_ratio,
                 "forward_pe": quote.forward_pe,
@@ -4995,12 +5131,17 @@ def _analysis_inputs(
     watchlist = []
     for report in reports:
         quote = report.quote
+        daily_change_pct = _finite_float(quote.daily_change_pct)
         watchlist.append(
             {
                 "ticker": report.company.ticker,
                 "name": report.company.name,
                 "price_eur": quote.current_price_eur,
-                "daily_change_pct": quote.daily_change_pct,
+                "daily_change_pct": (
+                    round(daily_change_pct, 2)
+                    if daily_change_pct is not None
+                    else None
+                ),
                 "news_sentiment": (
                     classify_sentiment(report.news_sentiment)[0]
                     if report.news_sentiment is not None
@@ -5053,6 +5194,39 @@ def _analysis_inputs(
         key=lambda item: item["average_daily_change_pct"], reverse=True
     )
     observed_sectors = len(sector_performance)
+    portfolio_tickers = {row["ticker"] for row in portfolio_data}
+    sector_peers = []
+    for position_row in portfolio_data:
+        sector = position_row.get("sector")
+        if not sector:
+            continue
+        peers = [
+            {
+                "ticker": row["ticker"],
+                "name": row["name"],
+                "daily_change_pct": row["daily_change_pct"],
+            }
+            for row in watchlist
+            if row.get("sector") == sector
+            and row["ticker"] not in portfolio_tickers
+        ]
+        peers = sorted(
+            peers,
+            key=lambda item: (
+                item["daily_change_pct"]
+                if item["daily_change_pct"] is not None
+                else -math.inf
+            ),
+            reverse=True,
+        )[:4]
+        if peers:
+            sector_peers.append(
+                {
+                    "ticker": position_row["ticker"],
+                    "sector": sector,
+                    "peers": peers,
+                }
+            )
 
     return {
         "portfolio": portfolio_data,
@@ -5064,6 +5238,7 @@ def _analysis_inputs(
             "sector_performance": sector_performance,
             "strongest_followed_sectors": sector_performance[:3],
             "weakest_followed_sectors": list(reversed(sector_performance[-3:])),
+            "sector_context": sector_peers,
             "sector_data_note": (
                 "Promedios del cambio diario de las empresas seguidas con sector disponible; "
                 "no son índices sectoriales de mercado."
@@ -5316,7 +5491,7 @@ FUENTES Y REGLAS
 1f. Venta parcial: exige +100 % en 12M, +40 % sobre SMA200, ATH y además valoración extrema o peso >12 % con valor >150 €; propone vender 30 %-50 % hacia Core/ETF. Venta total: exige deterioro estructural comprobado y posición >=25 €. Las señales son informativas y las posiciones Core quedan protegidas ante venta por máximos.
 2. Revisa global_market_radar y NOTICIAS para contextualizar mercados mundiales y EE. UU.: bancos centrales, tipos, Fed, inflacion, fiscalidad/regulacion, resultados y guias empresariales, informes, riesgos geopoliticos, miedo/aversion al riesgo y sentimiento (incluido VIX si aparece en macro_indicators). Distingue hechos de inferencias. No completes con conocimiento no verificado si las fuentes no hablan de un tema.
 2a. Contrasta obligatoriamente las afirmaciones y cifras con web_verification, además de DATOS, NOTICIAS y global_market_radar. Señala catalizadores respaldados por varias fuentes y discrepancias numéricas entre fuentes; si falta contraste o una fuente falla, dilo. No inventes hechos, cifras, fechas ni fuentes que no aparezcan en los datos recibidos.
-3. En position_analysis incluye exactamente una entrada por ticker elegible de DATOS.portfolio. Indica ticker, nombre, accion (MANTENER, COMPRAR o VENDER) y motivo de su movimiento de hoy. Relaciona variacion, titulares, resultados, sector o macro solo cuando haya evidencia. Copia exactamente daily_change_pct de DATOS; si falta, dilo y no atribuyas causalidad sin fuente. Si no hay catalizador, indicalo expresamente.
+3. En position_analysis incluye exactamente una entrada por ticker elegible de DATOS.portfolio. Indica ticker, nombre, accion (MANTENER, COMPRAR o VENDER) y una explicacion protagonista de 120–180 palabras del por qué hoy se mueve. Para cada posicion: sintetiza noticias propias con fuente y fecha, revisiones, contratos, regulación, resultados o guias; si no existe catalizador corporativo reciente, explica claramente que no hay noticia propia y atribuye con cautela el movimiento al sector/pares, macro/VIX o dinamica tecnica disponible. Copia exactamente daily_change_pct de DATOS y mantenlo a dos decimales con signo; si falta, dilo y no atribuyas causalidad sin fuente.
 4. Riesgos solo de posiciones elegibles de cartera y limitaciones de datos que las afecten. No analices como posiciones ni menciones en recomendaciones EUNL.DE, XDWT.DE, MELI, MSCIW o XTDE; se excluyen deliberadamente.
 5. recommended_changes debe proponer una postura global y MANTENER/COMPRAR/VENDER para cada posicion, coherente con position_analysis y sell_candidates. No recomiendes operar por una caida diaria aislada; explica tesis e invalidacion. No lo presentes como orden.
 6. Usa global_market_radar para oportunidades ajenas a la cartera. top_buys debe priorizar las 3 a 5 mejores candidatas de DATOS.watchlist cuando haya evidencia suficiente, valorando PEG/PER, caidas, catalizadores y riesgos; devuelve menos si los datos no alcanzan. external_ideas puede incluir acciones individuales fuera de lista con una oportunidad de recuperacion tras caida (buy on the dip) apoyada por noticias y metricas recibidas, ademas de diversificacion util. Identifica ticker y empresa en category/examples, explica que comprobar y riesgos; devuelve lista vacia si no hay oportunidad demostrable. No inventes metricas ni presentes ejemplos sin verificar como hechos.
@@ -5333,11 +5508,14 @@ METODO
 5. Aclara cobertura, antiguedad y limitaciones de feeds/indicadores, y di si no se puede atribuir el movimiento diario a noticias concretas.
 
 ESTILO
-- Hasta 90 palabras por posicion/candidata: tesis, catalizador y fecha, impacto, riesgo/invalidacion y confianza.
+- Expresa toda variacion diaria y porcentaje con 2 decimales y signo, por ejemplo +0,20 % o -0,45 %. Usa separador decimal de coma en texto humano y conserva el dato JSON numerico con punto.
+- Secciones periféricas al grano: telegram_summary máximo 55 palabras; market_context 3–4 puntos breves; portfolio_assessment máximo 85 palabras; diversification máximo 85; recommended_changes máximo 90; top_buys máximo 60 palabras por candidata; external_ideas máximo 60; sell_candidates máximo 60; risks 3–4 bullets concisos.
+- position_analysis: 120–180 palabras por posición, con la variacion, catalizador o ausencia de catalizador, precio actual, distancia a SMA200, PER+PEG, precio suelo/soprte ATR, próximo hito, riesgo principal, impacto y nivel de confianza.
+- top_buys y candidatas mantienen como máximo 60 palabras por entrada.
 - Cifras con unidad y fecha. MANTENER/COMPRAR/VENDER es evaluacion analitica, no instruccion.
 - En todos los campos de texto libre, menciona las empresas por su nombre legible y nunca por tickers tecnicos. Conserva los tickers exactos solo en los campos JSON "ticker" que exige el esquema.
 - top_buys solo usa tickers de DATOS.watchlist; sell_candidates y position_analysis solo DATOS.portfolio. En position_analysis, top_buys, external_ideas y sell_candidates utiliza explícitamente el diagnóstico PER+PEG y su veredicto cuando exista, aplicando preferencia por Forward PE, cautela ante beneficios TTM atípicos y comparación sectorial. No omitas posiciones elegibles.
-- action_signal es HOLD, WATCH, REBALANCE o RISK_ALERT; HOLD por defecto si no hay motivo accionable. telegram_summary resume en espanol en maximo 60 palabras.
+- action_signal es HOLD, WATCH, REBALANCE o RISK_ALERT; HOLD por defecto si no hay motivo accionable. telegram_summary resume en espanol en maximo 55 palabras.
 - Es informacion, no asesoramiento financiero personalizado ni una prediccion.
 - Aquí tienes las noticias de hoy:
 <<NOTICIAS>>
@@ -5346,17 +5524,17 @@ ESTILO
 - web_verification contiene contraste determinista de Bing News RSS y, cuando está disponible, Finviz. Distingue datos secundarios de los datos Yahoo; informa discrepancias indicadas y no supongas que una consulta fallida confirma nada.
 - Devuelve SOLO JSON valido, sin Markdown, con estas claves:
 {
-  "portfolio_assessment": "estado de cartera, maximo 120 palabras",
-  "diversification": "concentraciones, solapamientos y huecos entre posiciones elegibles",
-  "position_analysis": [{"ticker": "TICKER de DATOS.portfolio", "name": "nombre", "action": "MANTENER", "reason": "variacion diaria exacta, evidencia o falta de catalizador, impacto y riesgo"}],
-  "recommended_changes": "postura global y propuesta MANTENER/COMPRAR/VENDER para cada posicion",
-  "top_buys": [{"ticker": "TICKER", "name": "nombre", "reason": "motivo, catalizador y riesgos"}],
-  "external_ideas": [{"category": "Accion individual externa o hueco", "examples": "ticker y empresa; a verificar si faltan datos", "reason": "evidencia de valoracion/caida/catalizador, motivo, riesgos y comprobaciones"}],
-  "sell_candidates": [{"ticker": "TICKER", "name": "nombre", "reason": "motivo y riesgos"}],
-  "market_context": "contexto mundial/EE. UU. y calendario con fuentes",
-  "risks": ["riesgos de posiciones y limitaciones que las afecten"],
+  "portfolio_assessment": "estado de cartera, maximo 85 palabras",
+  "diversification": "concentraciones, solapamientos y huecos entre posiciones elegibles, maximo 85 palabras",
+  "position_analysis": [{"ticker": "TICKER de DATOS.portfolio", "name": "nombre", "action": "MANTENER", "reason": "explicacion protagonista de 120–180 palabras: variacion a 2 decimales, catalizador propio o ausencia, sector/pares/macro/técnica, impacto y riesgo"}],
+  "recommended_changes": "postura global y propuesta MANTENER/COMPRAR/VENDER para cada posicion, maximo 90 palabras",
+  "top_buys": [{"ticker": "TICKER", "name": "nombre", "reason": "motivo, catalizador y riesgos, maximo 60 palabras"}],
+  "external_ideas": [{"category": "Accion individual externa o hueco", "examples": "ticker y empresa; a verificar si faltan datos", "reason": "evidencia de valoracion/caida/catalizador, motivo, riesgos y comprobaciones, maximo 60 palabras"}],
+  "sell_candidates": [{"ticker": "TICKER", "name": "nombre", "reason": "motivo y riesgos, maximo 60 palabras"}],
+  "market_context": "3–4 puntos breves sobre macro/VIX, catalizadores reales de hoy/48 h y proximos eventos de 14 dias",
+  "risks": ["3–4 bullets concisos sobre riesgos de posiciones y limitaciones"],
   "action_signal": "HOLD",
-  "telegram_summary": "resumen en espanol de hasta 60 palabras"
+  "telegram_summary": "resumen en espanol de hasta 55 palabras"
 }
 
 DATOS (JSON):
@@ -6772,6 +6950,8 @@ def _telegram_clean_text(value: Any, *, limit: int = 1400) -> str:
     text = re.sub(r"\[(?:DATO|HECHO|INFERENCIA)\]", "", text, flags=re.IGNORECASE)
     text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = re.sub(r"\s+([,.;:])", r"\1", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
     if len(text) > limit:
         text = text[: limit - 1].rsplit(" ", 1)[0].rstrip() + "…"
     return text
@@ -6787,12 +6967,6 @@ def _telegram_bullets(value: Any, *, limit: int = 50000) -> list[str]:
         if not line:
             continue
         sentences = re.split(r"(?<=[.!?])\s+", line)
-        if len(sentences) == 1 and len(line.split()) > 22:
-            words = line.split()
-            sentences = [
-                " ".join(words[index : index + 18])
-                for index in range(0, len(words), 18)
-            ]
         bullet_items.extend(part.strip() for part in sentences if part.strip())
     return [
         "• " + html.escape(item, quote=False)
@@ -6836,7 +7010,7 @@ def _telegram_company_card(
     title = f"{emoji} <b>{html.escape(clean_name, quote=False)}</b>"
     if posture:
         title += f" · <i>{html.escape(posture, quote=False)}</i>"
-    bullets = _telegram_bullets(reason, limit=1400)
+    bullets = _telegram_bullets(reason, limit=2000)
     return "\n".join([title, *bullets])
 
 
@@ -7513,15 +7687,20 @@ def _pool_exhausted_on_daily_quota(
 def _format_financial_news(items: list[FinancialNewsItem]) -> str:
     if not items:
         return ""
-    return "\n".join(
-        (
+    lines = []
+    for item in items:
+        source_label = (
+            "Google News RSS"
+            if "news.google.com" in item.url.lower()
+            else "Yahoo Finance RSS"
+        )
+        lines.append(
             f"- {item.company} ({item.ticker}) · "
             f"{item.published.strftime('%Y-%m-%d %H:%M %Z')}: {item.title}. "
             f"Resumen: {item.summary or 'No hay resumen en el feed.'} "
-            f"Fuente: Yahoo Finance RSS ({item.url})"
+            f"Fuente: {source_label} ({item.url})"
         )
-        for item in items
-    )
+    return "\n".join(lines)
 
 
 def _conservative_prompt_token_estimate(prompt: str) -> int:
@@ -7814,18 +7993,6 @@ def analyze_portfolio(
             if (summary := _floor_analysis_summary(status)) is not None
         },
     }
-    financial_news = [
-        item
-        for item in collect_financial_news(COMPANIES, now_local.date())
-        if not _is_ai_excluded_position(item.ticker, item.company)
-    ]
-    global_market_radar = collect_market_radar(now_local)
-    vix_data = fetch_vix_data()
-    raw_analysis_inputs = _analysis_inputs(
-        analysis_reports,
-        analysis_portfolio,
-        floor_statuses,
-    )
     dip_candidates = deterministic_signals.get("dip_candidates")
     if not isinstance(dip_candidates, list):
         dip_candidates = buy_the_dip_candidates(
@@ -7834,11 +8001,96 @@ def analyze_portfolio(
             now_local,
             floor_statuses=floor_statuses,
         )
+
+    reports_by_ticker = {
+        report.company.ticker: report
+        for report in analysis_reports
+        if report.company.ticker
+    }
+    reports_by_name = {
+        report.company.name.casefold(): report
+        for report in analysis_reports
+    }
+    portfolio_companies: list[Company] = []
+    for position in analysis_portfolio:
+        report = (
+            reports_by_ticker.get(position.asset.ticker)
+            or reports_by_name.get(position.asset.name.casefold())
+        )
+        if report is not None:
+            company = report.company
+        else:
+            company = Company(position.asset.name, position.asset.ticker)
+        if company.ticker:
+            portfolio_companies.append(company)
+    portfolio_companies = list(
+        dict.fromkeys(portfolio_companies)
+    )
+    candidate_companies: list[Company] = []
+    for candidate in dip_candidates:
+        if not isinstance(candidate, dict):
+            continue
+        ticker = candidate.get("ticker")
+        if not isinstance(ticker, str):
+            continue
+        report = reports_by_ticker.get(ticker)
+        if report is not None:
+            candidate_company = report.company
+        else:
+            candidate_company = Company(
+                str(candidate.get("name") or ticker),
+                ticker,
+            )
+        if candidate_company.ticker and candidate_company not in portfolio_companies:
+            candidate_companies.append(candidate_company)
+    news_window_hours = (
+        72
+        if now_local.weekday() in {0, 5, 6}
+        else 48
+    )
+    recent_news_companies = tuple(
+        dict.fromkeys((*portfolio_companies, *candidate_companies))
+    )
+    financial_news = collect_recent_portfolio_news(
+        recent_news_companies,
+        now_local,
+        window_hours=news_window_hours,
+        max_items=MAX_GEMINI_NEWS_ITEMS,
+    )
+    fallback_financial_news = collect_financial_news(
+        recent_news_companies,
+        now_local.date(),
+    )
+    if fallback_financial_news or financial_news:
+        merged_news: dict[tuple[str, str], FinancialNewsItem] = {}
+        for item in (*fallback_financial_news, *financial_news):
+            if _is_ai_excluded_position(item.ticker, item.company):
+                continue
+            normalized = unicodedata.normalize("NFKC", item.title).casefold()
+            normalized = " ".join(
+                re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE).split()
+            )
+            key = (item.ticker.casefold(), normalized)
+            if normalized:
+                merged_news.setdefault(key, item)
+        financial_news = sorted(
+            merged_news.values(),
+            key=lambda item: item.published,
+            reverse=True,
+        )[:MAX_GEMINI_NEWS_ITEMS]
+    global_market_radar = collect_market_radar(now_local)
+    vix_data = fetch_vix_data()
+    raw_analysis_inputs = _analysis_inputs(
+        analysis_reports,
+        analysis_portfolio,
+        floor_statuses,
+    )
     web_verification = collect_web_verification(
         analysis_reports,
         analysis_portfolio,
         financial_news,
         dip_candidates=dip_candidates,
+        reference_time=now_local,
     )
     base_inputs = enrich_inputs(
         raw_analysis_inputs,
