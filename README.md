@@ -73,7 +73,9 @@ análisis IA. El agente no ejecuta órdenes.
 
 [`ai_providers.py`](./ai_providers.py) y [`ai_config.json`](./ai_config.json)
 definen la selección y protección de proveedores. La cadena configurada es
-Gemini Hydrogen, Gemini Flash y Flash Lite, Groq y OpenRouter Free; Cerebras y
+`gemini-helium` → `gemini-4-hydrogen` → `gemini-3.8-flash` →
+`gemini-3.5-flash-lite` → Groq (`openai/gpt-oss-20b`) → OpenRouter Free
+(`openrouter/free`). Cerebras y
 Mistral están deshabilitados. Las claves inexistentes no se imprimen ni se
 incluyen en prompts. El código aplica validación de salida, reintentos,
 backoff, cortacircuitos, reducción del prompt y salvaguardas para no seleccionar

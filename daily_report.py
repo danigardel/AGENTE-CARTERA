@@ -70,18 +70,18 @@ GEMINI_MODEL = os.getenv(
     "GEMINI_MODEL",
     str(AI_PROVIDER_CONFIG.providers.get("gemini", {}).get("default_model", "")),
 )
-GEMINI_FALLBACK_MODEL = os.getenv(
-    "GEMINI_FALLBACK_MODEL",
+GEMINI_HYDROGEN_MODEL = os.getenv(
+    "GEMINI_HYDROGEN_MODEL",
     str(
-        AI_PROVIDER_CONFIG.providers.get("gemini_fallback", {}).get(
+        AI_PROVIDER_CONFIG.providers.get("gemini_hydrogen", {}).get(
             "default_model", ""
         )
     ),
 )
-GEMINI_37_FALLBACK_MODEL = os.getenv(
-    "GEMINI_37_FALLBACK_MODEL",
+GEMINI_FALLBACK_MODEL = os.getenv(
+    "GEMINI_FALLBACK_MODEL",
     str(
-        AI_PROVIDER_CONFIG.providers.get("gemini_37_fallback", {}).get(
+        AI_PROVIDER_CONFIG.providers.get("gemini_fallback", {}).get(
             "default_model", ""
         )
     ),
@@ -5463,6 +5463,80 @@ def _reduce_analysis_context(
                 watchlist.pop()
                 removed += 1
                 continue
+            risk_metrics = reduced.get("deterministic_signals")
+            if isinstance(risk_metrics, dict):
+                risk_metrics = risk_metrics.get("portfolio_risk_metrics")
+            if isinstance(risk_metrics, dict):
+                changed = False
+                for key in (
+                    "correlation_matrix",
+                    "lookthrough",
+                    "correlation_vs_eunl",
+                    "note",
+                ):
+                    if key in risk_metrics:
+                        risk_metrics.pop(key)
+                        changed = True
+                stress_tests = risk_metrics.get("stress_tests")
+                if isinstance(stress_tests, dict):
+                    for value in stress_tests.values():
+                        if isinstance(value, dict):
+                            for key in ("assumption", "description", "note"):
+                                if key in value:
+                                    value.pop(key)
+                                    changed = True
+                if changed:
+                    removed += 1
+                    continue
+            previous_memory = reduced.get("previous_analysis_memory")
+            if isinstance(previous_memory, dict):
+                changed = False
+                if "position_analysis" in previous_memory:
+                    previous_memory.pop("position_analysis")
+                    changed = True
+                for key, value in list(previous_memory.items()):
+                    if isinstance(value, str) and len(value) > 250:
+                        previous_memory[key] = value[:247] + "..."
+                        changed = True
+                    elif isinstance(value, list):
+                        compacted = [
+                            (
+                                item[:247] + "..."
+                                if isinstance(item, str) and len(item) > 250
+                                else item
+                            )
+                            for item in value
+                        ]
+                        if compacted != value:
+                            previous_memory[key] = compacted
+                            changed = True
+                if changed:
+                    removed += 1
+                    if prompt_size() <= max_chars:
+                        continue
+                if prompt_size() > max_chars:
+                    reduced.pop("previous_analysis_memory", None)
+                    removed += 1
+                    continue
+            positions = reduced.get("portfolio")
+            if isinstance(positions, list) and positions:
+                changed = False
+                for position in positions:
+                    if not isinstance(position, dict):
+                        continue
+                    for key in (
+                        "valuation_interpretation",
+                        "criteria",
+                        "prices_eur",
+                        "technical_components_eur",
+                        "valuation_verdict",
+                    ):
+                        if key in position:
+                            position.pop(key)
+                            changed = True
+                if changed:
+                    removed += 1
+                    continue
             raise ValueError(
                 "El contexto esencial de cartera supera el límite configurable "
                 f"de {max_chars} caracteres."
@@ -5729,13 +5803,20 @@ def _build_analysis_prompt(inputs: dict[str, Any]) -> str:
     return build_analysis_prompt(inputs, datetime.now(TIMEZONE))
 
 
+def _uses_interactions_api(model: str | None) -> bool:
+    return isinstance(model, str) and model.strip().casefold() in {
+        "gemini-helium",
+        "gemini-4-hydrogen",
+    }
+
+
 def _is_hydrogen_model(model: str | None) -> bool:
-    return isinstance(model, str) and model.strip().casefold() == "gemini-4-hydrogen"
+    return _uses_interactions_api(model)
 
 
 def gemini_endpoint(base_url: str, model: str) -> str:
     base = base_url.rstrip("/")
-    if _is_hydrogen_model(model):
+    if _uses_interactions_api(model):
         if base.endswith("/models"):
             base = base[: -len("/models")]
         return f"{base}/interactions"
@@ -5749,7 +5830,7 @@ def build_request_body(
     json_mode: bool = True,
     max_output_tokens: int | None = None,
 ) -> dict[str, Any]:
-    if _is_hydrogen_model(model):
+    if _uses_interactions_api(model):
         body: dict[str, Any] = {
             "model": model,
             "input": prompt,
@@ -7484,12 +7565,24 @@ def _gemini_synthesis_candidates(primary_model: str) -> list[tuple[str, str]]:
         if isinstance(base_url, str) and base_url.startswith("https://"):
             candidates.append((candidate_model, base_url))
 
+    candidates = [
+        (candidate_model, base_url)
+        for candidate_model, base_url in candidates
+        if not _uses_interactions_api(candidate_model)
+    ]
+    priority = {
+        GEMINI_FALLBACK_MODEL: 0,
+        GEMINI_FLASH_LITE_MODEL: 1,
+        GEMINI_HYDROGEN_MODEL: 2,
+        GEMINI_MODEL: 3,
+    }
+    candidates.sort(key=lambda item: priority.get(item[0], 99))
+
     if not candidates:
         candidates = [
             (candidate_model, GEMINI_API_URL)
             for candidate_model in (
                 GEMINI_FALLBACK_MODEL,
-                GEMINI_37_FALLBACK_MODEL,
                 GEMINI_FLASH_LITE_MODEL,
             )
             if candidate_model and candidate_model != primary_model
@@ -7812,6 +7905,7 @@ def analyze_portfolio(
             news_text=profiled_news,
         )
 
+    failed_permanent_keys: set[str] = set()
     for provider_name in AI_PROVIDER_CONFIG.provider_order:
         provider_spec = AI_PROVIDER_CONFIG.providers.get(provider_name, {})
         if provider_spec.get("enabled") is False:
@@ -7824,8 +7918,8 @@ def analyze_portfolio(
             configured = configured_model(provider_spec)
             if not configured:
                 configured = {
+                        "gemini_hydrogen": GEMINI_HYDROGEN_MODEL,
                     "gemini_fallback": GEMINI_FALLBACK_MODEL,
-                    "gemini_37_fallback": GEMINI_37_FALLBACK_MODEL,
                     "gemini_flash_lite": GEMINI_FLASH_LITE_MODEL,
                 }.get(provider_name, "")
             active_model = model if provider_name == "gemini" else configured
@@ -7873,7 +7967,7 @@ def analyze_portfolio(
                 logging.warning("Se reduce o se omite Gemini por tamaño: %s", error)
                 continue
             start_index = rotation_state["next_api_key_index"] % len(keys)
-            if _is_hydrogen_model(active_model):
+            if _uses_interactions_api(active_model):
                 prompt_tokens = _measure_hydrogen_prompt_tokens(
                     prompt,
                     active_model,
@@ -7908,6 +8002,8 @@ def analyze_portfolio(
                         continue
             for offset in range(len(keys)):
                 key_index = (start_index + offset) % len(keys)
+                if keys[key_index] in failed_permanent_keys:
+                    continue
                 endpoint = gemini_endpoint(gemini_base_url, active_model)
                 try:
                     response = post_gemini(
@@ -7930,6 +8026,21 @@ def analyze_portfolio(
                     request_errors.append(error)
                     model_errors_for_warning.append(error)
                     status = _http_status(error)
+                    if _model_not_found(error):
+                        logging.warning(
+                            "Gemini informó que el modelo %s no existe (HTTP 404); "
+                            "se pasa inmediatamente al siguiente modelo.",
+                            active_model,
+                        )
+                        break
+                    if status in (401, 402, 403):
+                        failed_permanent_keys.add(keys[key_index])
+                        logging.warning(
+                            "Gemini rechazó permanentemente una clave (HTTP %s); "
+                            "se excluye para los modelos Gemini restantes de esta ejecución.",
+                            status,
+                        )
+                        continue
                     if (
                         classify_error(error) == "prompt_too_large"
                         and not gemini_slim_retry_used

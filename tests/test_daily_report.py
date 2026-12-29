@@ -110,6 +110,8 @@ from daily_report import (
     fetch_quote,
     fetch_vix_data,
     gemini_endpoint,
+    _uses_interactions_api,
+    _gemini_synthesis_candidates,
     load_portfolio_transactions,
     load_portfolio_activity,
     portfolio_assets_from_transactions,
@@ -4670,7 +4672,7 @@ class SentimentTests(unittest.TestCase):
         self.assertEqual(
             count_mock.call_args.args[0],
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-4-hydrogen:countTokens",
+            "gemini-helium:countTokens",
         )
         self.assertEqual(
             [call.args[0] for call in post_mock.call_args_list],
@@ -4720,10 +4722,26 @@ class SentimentTests(unittest.TestCase):
             "https://generativelanguage.googleapis.com/v1beta/interactions",
         )
         self.assertEqual(
+            gemini_endpoint(base_url, "gemini-helium"),
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+        )
+        self.assertTrue(_uses_interactions_api("gemini-helium"))
+        self.assertTrue(_uses_interactions_api("gemini-4-hydrogen"))
+        self.assertEqual(
             gemini_endpoint(base_url, "gemini-3.8-flash"),
             "https://generativelanguage.googleapis.com/v1beta/models/"
             "gemini-3.8-flash:generateContent",
         )
+
+    def test_gemini_synthesis_candidates_prioritize_generate_content_models(self):
+        candidates = _gemini_synthesis_candidates("gemini-helium")
+        candidate_models = [model for model, _ in candidates]
+
+        self.assertGreater(len(candidate_models), 0)
+        self.assertEqual(candidate_models[0], "gemini-3.8-flash")
+        self.assertIn("gemini-3.5-flash-lite", candidate_models)
+        self.assertNotIn("gemini-helium", candidate_models)
+        self.assertNotIn("gemini-4-hydrogen", candidate_models)
 
     def test_gemini_quota_warning_includes_provider_quota_dimensions(self):
         response = SimpleNamespace(
@@ -4851,6 +4869,34 @@ class SentimentTests(unittest.TestCase):
             [call.kwargs["headers"]["x-goog-api-key"] for call in post_mock.call_args_list],
             ["first-key", "second-key"],
         )
+
+    @patch("daily_report.requests.post")
+    def test_gemini_402_key_is_skipped_across_remaining_models(self, post_mock):
+        payment_response = SimpleNamespace(
+            status_code=402,
+            headers={},
+            json=lambda: {"error": {"message": "Credits exhausted"}},
+        )
+        post_mock.return_value = SimpleNamespace(
+            raise_for_status=lambda: (_ for _ in ()).throw(
+                requests.HTTPError(response=payment_response)
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            analysis = analyze_portfolio(
+                [],
+                [],
+                api_key="first-key,second-key",
+                cache_path=Path(temp_dir) / "gemini_cache.json",
+            )
+
+        self.assertEqual(post_mock.call_count, 2)
+        used_keys = [
+            call.kwargs["headers"]["x-goog-api-key"]
+            for call in post_mock.call_args_list
+        ]
+        self.assertEqual(used_keys, ["first-key", "second-key"])
 
     @patch("daily_report.requests.post")
     def test_gemini_pool_exhausts_keys_on_503_and_negative_caches_all_429(
@@ -5089,9 +5135,9 @@ class SentimentTests(unittest.TestCase):
                 cache_path=Path(temp_dir) / "gemini_cache.json",
             )
 
-        self.assertIn("Gemini (gemini-4-hydrogen)", analysis.warning)
+        self.assertIn("Gemini (gemini-helium)", analysis.warning)
         self.assertIn("Gemini (gemini-3.8-flash)", analysis.warning)
-        self.assertIn("Gemini (gemini-3.8-flash-lite)", analysis.warning)
+        self.assertIn("Gemini (gemini-3.5-flash-lite)", analysis.warning)
         self.assertNotIn("groq", analysis.warning)
         self.assertEqual(post_mock.call_count, 3)
 
@@ -6383,6 +6429,82 @@ class SentimentTests(unittest.TestCase):
             }
         ]
         self.assertIsNone(_previous_analysis_memory(cached_data))
+
+    def test_prompt_reduction_compacts_large_portfolio_risk_and_memory(self):
+        now = datetime(2026, 10, 6, 12, 0, tzinfo=TIMEZONE)
+        portfolio = []
+        for index in range(11):
+            portfolio.append(
+                {
+                    "ticker": f"EX{index}",
+                    "name": f"Example {index}",
+                    "weight_pct": 9.09,
+                    "current_price_eur": 100.0 + index,
+                    "daily_change_pct": 1.25,
+                    "returns_pct": {"1D": 1.25, "1W": -2.0},
+                    "risk_zones": {"status": "review"},
+                    "forward_pe": 20.0,
+                    "peg": 1.1,
+                    "valuation_combination": "Crecimiento a Buen Precio",
+                    "price_floor": {"review_eur": 90.0},
+                    "valuation_interpretation": "Texto redundante " * 400,
+                    "criteria": "Criterios largos " * 400,
+                    "prices_eur": {"1Y": 999.0},
+                    "technical_components_eur": {"sma": 999.0},
+                    "valuation_verdict": "Veredicto largo " * 400,
+                }
+            )
+        inputs = {
+            "portfolio": portfolio,
+            "watchlist": [
+                {"ticker": f"WL{index}", "name": "Activo", "headlines": []}
+                for index in range(15)
+            ],
+            "global_market_radar": [
+                {"title": "Radar " * 1000},
+            ],
+            "deterministic_signals": {
+                "portfolio_risk_metrics": {
+                    "correlation_matrix": {"EX0": {"EX1": 0.9}},
+                    "lookthrough": {"EX0": ["A" * 1000]},
+                    "correlation_vs_eunl": 0.75,
+                    "note": "Nota " * 1000,
+                    "stress_tests": {
+                        "crash": {
+                            "return_pct": -20.0,
+                            "assumption": "Supuesto " * 500,
+                        }
+                    },
+                    "max_drawdown_pct": -12.5,
+                }
+            },
+            "previous_analysis_memory": {
+                "position_analysis": ["Posición histórica " * 500],
+                "portfolio_assessment": "Texto anterior " * 1000,
+            },
+        }
+
+        reduced, news_text = _reduce_analysis_context(
+            inputs,
+            "Noticias largas " * 1000,
+            now,
+            18_000,
+        )
+        prompt = build_analysis_prompt(reduced, now, news_text=news_text)
+
+        self.assertLessEqual(len(prompt), 18_000)
+        self.assertEqual(len(reduced["portfolio"]), 11)
+        for position in reduced["portfolio"]:
+            self.assertIn("ticker", position)
+            self.assertIn("name", position)
+            self.assertIn("weight_pct", position)
+            self.assertNotIn("valuation_interpretation", position)
+            self.assertNotIn("criteria", position)
+            self.assertNotIn("prices_eur", position)
+        risk_metrics = reduced["deterministic_signals"]["portfolio_risk_metrics"]
+        self.assertNotIn("correlation_matrix", risk_metrics)
+        self.assertNotIn("lookthrough", risk_metrics)
+        self.assertEqual(risk_metrics["max_drawdown_pct"], -12.5)
 
     def test_prompt_reduction_keeps_portfolio_and_previous_analysis_memory(self):
         now = datetime(2026, 10, 6, 12, 0, tzinfo=TIMEZONE)

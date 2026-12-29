@@ -86,6 +86,49 @@ class AIProviderTests(unittest.TestCase):
         self.assertEqual(post_mock.call_count, 2)
         sleep_mock.assert_called_once_with(2)
 
+    @patch("ai_providers.time.sleep")
+    @patch("ai_providers.requests.post")
+    def test_daily_quota_and_large_retry_after_rotate_without_backoff(
+        self,
+        post_mock,
+        sleep_mock,
+    ):
+        daily_response = SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "120"},
+            json=lambda: {
+                "error": {
+                    "details": [
+                        {
+                            "reason": "RATE_LIMIT_EXCEEDED",
+                            "quotaId": "requests-per-day",
+                            "quotaMetric": "generativelanguage.googleapis.com/generate_requests",
+                            "quotaFailure": {"quotaFailures": [{"quotaId": "daily"}]},
+                        }
+                    ]
+                }
+            },
+        )
+        post_mock.side_effect = requests.HTTPError(response=daily_response)
+        config = AIProviderConfig(
+            max_retries=2,
+            max_backoff_seconds=10,
+            circuit_failure_threshold=20,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(requests.HTTPError):
+                post_gemini_request(
+                    "https://example.test/generate",
+                    "test-key",
+                    {"contents": []},
+                    config=config,
+                    state_path=Path(temp_dir) / "provider_state.json",
+                )
+
+        post_mock.assert_called_once()
+        sleep_mock.assert_not_called()
+
     def test_circuit_breaker_persists_open_state(self):
         config = AIProviderConfig(
             circuit_failure_threshold=1,
@@ -150,8 +193,8 @@ class AIProviderTests(unittest.TestCase):
             config.provider_order,
             (
                 "gemini",
+                "gemini_hydrogen",
                 "gemini_fallback",
-                "gemini_37_fallback",
                 "gemini_flash_lite",
                 "groq",
                 "openrouter",
@@ -159,6 +202,10 @@ class AIProviderTests(unittest.TestCase):
         )
         self.assertEqual(
             config.providers["gemini"]["default_model"],
+            "gemini-helium",
+        )
+        self.assertEqual(
+            config.providers["gemini_hydrogen"]["default_model"],
             "gemini-4-hydrogen",
         )
         self.assertEqual(
@@ -166,8 +213,8 @@ class AIProviderTests(unittest.TestCase):
             "gemini-3.8-flash",
         )
         self.assertEqual(
-            config.providers["gemini_37_fallback"]["default_model"],
-            "gemini-3.7-flash",
+            config.providers["gemini_flash_lite"]["default_model"],
+            "gemini-3.5-flash-lite",
         )
         self.assertEqual(config.gemini_tpm_safety_limit_tokens, 200_000)
         self.assertFalse(config.providers["cerebras"]["enabled"])

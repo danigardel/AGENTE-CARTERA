@@ -1,8 +1,8 @@
 {
   "provider_order": [
     "gemini",
+    "gemini_hydrogen",
     "gemini_fallback",
-    "gemini_37_fallback",
     "gemini_flash_lite",
     "groq",
     "openrouter"
@@ -10,9 +10,9 @@
   "gemini_tpm_safety_limit_tokens": 200000,
   "gemini_summary_chunk_bytes": 80000,
   "gemini_summary_output_tokens": 2048,
-  "max_retries": 2,
+  "max_retries": 1,
   "base_backoff_seconds": 1,
-  "max_backoff_seconds": 30,
+  "max_backoff_seconds": 10,
   "circuit_failure_threshold": 5,
   "circuit_cooldown_seconds": 300,
   "profiles": {
@@ -25,7 +25,7 @@
       "summary_chars": 2000
     },
     "reduced": {
-      "max_prompt_chars": 20000,
+      "max_prompt_chars": 18000,
       "company_news_items": 25,
       "news_per_company": 3,
       "macro_headlines": 40,
@@ -40,6 +40,20 @@
       "base_url_env": "GEMINI_API_BASE_URL",
       "api_key_env": "GEMINI_API_KEY",
       "model_env": "GEMINI_MODEL",
+      "default_model": "gemini-helium",
+      "max_prompt_chars": 150000,
+      "rpm": null,
+      "tpm": null,
+      "rpd": null,
+      "tpd": null,
+      "enabled": true
+    },
+    "gemini_hydrogen": {
+      "kind": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
+      "base_url_env": "GEMINI_HYDROGEN_API_BASE_URL",
+      "api_key_env": "GEMINI_API_KEY",
+      "model_env": "GEMINI_HYDROGEN_MODEL",
       "default_model": "gemini-4-hydrogen",
       "max_prompt_chars": 150000,
       "rpm": null,
@@ -62,27 +76,13 @@
       "tpd": null,
       "enabled": true
     },
-    "gemini_37_fallback": {
-      "kind": "gemini",
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
-      "base_url_env": "GEMINI_37_FALLBACK_API_BASE_URL",
-      "api_key_env": "GEMINI_API_KEY",
-      "model_env": "GEMINI_37_FALLBACK_MODEL",
-      "default_model": "gemini-3.7-flash",
-      "max_prompt_chars": 150000,
-      "rpm": null,
-      "tpm": null,
-      "rpd": null,
-      "tpd": null,
-      "enabled": true
-    },
     "gemini_flash_lite": {
       "kind": "gemini",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/models",
       "base_url_env": "GEMINI_FLASH_LITE_API_BASE_URL",
       "api_key_env": "GEMINI_API_KEY",
       "model_env": "GEMINI_FLASH_LITE_MODEL",
-      "default_model": "gemini-3.8-flash-lite",
+      "default_model": "gemini-3.5-flash-lite",
       "max_prompt_chars": 150000,
       "rpm": null,
       "tpm": null,

@@ -20,13 +20,15 @@ import requests
 class AIProviderConfig:
     provider_order: tuple[str, ...] = (
         "gemini",
+        "gemini_hydrogen",
         "gemini_fallback",
-        "gemini_37_fallback",
         "gemini_flash_lite",
+        "groq",
+        "openrouter",
     )
-    max_retries: int = 2
+    max_retries: int = 1
     base_backoff_seconds: float = 1.0
-    max_backoff_seconds: float = 30.0
+    max_backoff_seconds: float = 10.0
     circuit_failure_threshold: int = 5
     circuit_cooldown_seconds: int = 300
     max_prompt_chars: int = 150_000
@@ -491,6 +493,38 @@ def _retry_after_seconds(error: requests.RequestException) -> float | None:
             return None
 
 
+def _response_indicates_daily_quota(error: requests.RequestException) -> bool:
+    response = getattr(error, "response", None)
+    if response is None:
+        return False
+    json_method = getattr(response, "json", None)
+    payload: Any = None
+    if callable(json_method):
+        try:
+            payload = json_method()
+        except (ValueError, AttributeError):
+            payload = None
+    serialized = json.dumps(payload, ensure_ascii=False) if payload is not None else ""
+    text = " ".join(
+        (
+            serialized,
+            str(getattr(response, "text", "") or ""),
+        )
+    ).casefold()
+    return any(
+        marker in text
+        for marker in (
+            "quota failure",
+            "perday",
+            "per day",
+            "daily",
+            "rpd",
+            "quotaid",
+            "quotametric",
+        )
+    )
+
+
 def count_gemini_tokens(
     url: str,
     api_key: str,
@@ -661,6 +695,14 @@ def post_gemini_request(
             breaker.record_success()
             return response
         except requests.RequestException as error:
+            status = getattr(getattr(error, "response", None), "status_code", None)
+            retry_after = _retry_after_seconds(error)
+            if status == 429 and (
+                _response_indicates_daily_quota(error)
+                or (retry_after is not None and retry_after > 60)
+            ):
+                breaker.record_failure()
+                raise
             if classify_error(error) != "retryable":
                 raise
             if attempt >= config.max_retries:
