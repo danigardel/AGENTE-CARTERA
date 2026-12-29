@@ -18,10 +18,33 @@ from ai_providers import (
     count_gemini_tokens,
     load_ai_config,
     post_gemini_request,
+    _response_indicates_daily_quota,
 )
 
 
 class AIProviderTests(unittest.TestCase):
+    def test_daily_quota_markers_ignore_minute_limits(self):
+        rpm_error = requests.HTTPError(
+            response=SimpleNamespace(
+                status_code=429,
+                headers={},
+                text="quotaid requests-per-minute quotaMetric RPM",
+                json=lambda: {
+                    "error": {"details": [{"quotaId": "requests-per-minute"}]}
+                },
+            )
+        )
+        daily_error = requests.HTTPError(
+            response=SimpleNamespace(
+                status_code=429,
+                headers={},
+                text="requests per_day",
+                json=lambda: {"error": {"message": "daily rpd limit"}},
+            )
+        )
+
+        self.assertFalse(_response_indicates_daily_quota(rpm_error))
+        self.assertTrue(_response_indicates_daily_quota(daily_error))
     def test_classifies_rate_limits_as_retryable_and_auth_errors_as_permanent(self):
         rate_limit = requests.HTTPError(
             response=SimpleNamespace(status_code=429, headers={})
@@ -117,17 +140,116 @@ class AIProviderTests(unittest.TestCase):
         )
 
         with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "provider_state.json"
             with self.assertRaises(requests.HTTPError):
                 post_gemini_request(
                     "https://example.test/generate",
                     "test-key",
                     {"contents": []},
                     config=config,
-                    state_path=Path(temp_dir) / "provider_state.json",
+                    state_path=state_path,
                 )
+            self.assertFalse(state_path.exists())
 
         post_mock.assert_called_once()
         sleep_mock.assert_not_called()
+
+    @patch("ai_providers.time.sleep")
+    @patch("ai_providers.requests.post")
+    def test_quota_and_auth_errors_do_not_trip_circuit_breaker_while_5xx_does(
+        self,
+        post_mock,
+        sleep_mock,
+    ):
+        config = AIProviderConfig(
+            max_retries=1,
+            base_backoff_seconds=1,
+            max_backoff_seconds=2,
+            circuit_failure_threshold=1,
+            circuit_cooldown_seconds=300,
+        )
+        rpm_429 = requests.HTTPError(
+            response=SimpleNamespace(
+                status_code=429,
+                headers={},
+                text="RPM limit reached",
+                json=lambda: {"error": {"message": "Rate limit exceeded"}},
+            )
+        )
+        daily_429 = requests.HTTPError(
+            response=SimpleNamespace(
+                status_code=429,
+                headers={},
+                text="requests_per_day",
+                json=lambda: {"error": {"message": "Daily quota exceeded"}},
+            )
+        )
+        forbidden_403 = requests.HTTPError(
+            response=SimpleNamespace(status_code=403, headers={})
+        )
+        server_503 = requests.HTTPError(
+            response=SimpleNamespace(status_code=503, headers={})
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "provider_state.json"
+            for non_breaker_error in (daily_429, rpm_429, forbidden_403):
+                post_mock.side_effect = non_breaker_error
+                with self.assertRaises(requests.HTTPError):
+                    post_gemini_request(
+                        "https://example.test/v1beta/interactions",
+                        "key-a",
+                        {"model": "gemini-helium"},
+                        config=config,
+                        state_path=state_path,
+                        model="gemini-helium",
+                    )
+            self.assertFalse(state_path.exists())
+
+            post_mock.side_effect = server_503
+            with self.assertRaises(requests.HTTPError):
+                post_gemini_request(
+                    "https://example.test/v1beta/interactions",
+                    "key-b",
+                    {"model": "gemini-helium"},
+                    config=config,
+                    state_path=state_path,
+                    model="gemini-helium",
+                )
+            stored = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertIn("opened_until", stored["gemini:gemini-helium"])
+
+    @patch("ai_providers.time.sleep")
+    @patch("ai_providers.requests.post")
+    def test_long_read_timeout_does_not_retry_same_key_and_records_breaker_failure(
+        self,
+        post_mock,
+        sleep_mock,
+    ):
+        post_mock.side_effect = requests.ReadTimeout("Read timed out")
+        config = AIProviderConfig(
+            max_retries=2,
+            base_backoff_seconds=1,
+            max_backoff_seconds=5,
+            circuit_failure_threshold=5,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_path = Path(temp_dir) / "provider_state.json"
+            with self.assertRaises(requests.ReadTimeout):
+                post_gemini_request(
+                    "https://example.test/v1beta/interactions",
+                    "key-1",
+                    {"model": "gemini-helium"},
+                    config=config,
+                    state_path=state_path,
+                    timeout=(10, 180),
+                    model="gemini-helium",
+                )
+            stored = json.loads(state_path.read_text(encoding="utf-8"))
+
+        post_mock.assert_called_once()
+        sleep_mock.assert_not_called()
+        self.assertEqual(stored["gemini:gemini-helium"]["failures"], 1)
 
     def test_circuit_breaker_persists_open_state(self):
         config = AIProviderConfig(
@@ -205,16 +327,40 @@ class AIProviderTests(unittest.TestCase):
             "gemini-helium",
         )
         self.assertEqual(
+            config.providers["gemini"]["request_timeout_seconds"],
+            180,
+        )
+        self.assertEqual(
+            config.providers["gemini"]["thinking_level"],
+            "high",
+        )
+        self.assertEqual(
             config.providers["gemini_hydrogen"]["default_model"],
             "gemini-4-hydrogen",
+        )
+        self.assertEqual(
+            config.providers["gemini_hydrogen"]["request_timeout_seconds"],
+            180,
+        )
+        self.assertEqual(
+            config.providers["gemini_hydrogen"]["thinking_level"],
+            "high",
         )
         self.assertEqual(
             config.providers["gemini_fallback"]["default_model"],
             "gemini-3.8-flash",
         )
         self.assertEqual(
+            config.providers["gemini_fallback"]["request_timeout_seconds"],
+            90,
+        )
+        self.assertEqual(
             config.providers["gemini_flash_lite"]["default_model"],
             "gemini-3.5-flash-lite",
+        )
+        self.assertEqual(
+            config.providers["gemini_flash_lite"]["request_timeout_seconds"],
+            60,
         )
         self.assertEqual(config.gemini_tpm_safety_limit_tokens, 200_000)
         self.assertFalse(config.providers["cerebras"]["enabled"])
@@ -223,6 +369,45 @@ class AIProviderTests(unittest.TestCase):
             config.providers["openrouter"]["default_model"],
             "openrouter/free",
         )
+
+    def test_load_ai_config_validates_request_timeout_and_thinking_level(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "ai_config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "provider_order": ["gemini"],
+                        "providers": {
+                            "gemini": {
+                                "kind": "gemini",
+                                "default_model": "gemini-helium",
+                                "request_timeout_seconds": 5,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "request_timeout_seconds"):
+                load_ai_config(config_path)
+
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "provider_order": ["gemini"],
+                        "providers": {
+                            "gemini": {
+                                "kind": "gemini",
+                                "default_model": "gemini-helium",
+                                "thinking_level": "extreme",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "thinking_level"):
+                load_ai_config(config_path)
 
     @patch("ai_providers.requests.post")
     def test_count_gemini_tokens_uses_count_tokens_endpoint_payload(self, post_mock):

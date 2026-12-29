@@ -39,9 +39,12 @@ from ai_providers import (
     OpenAICompatibleProvider,
     PromptTooLarge,
     ProviderCircuitOpen,
+    VALID_THINKING_LEVELS,
     classify_error,
     configured_api_keys,
     configured_model,
+    configured_request_timeout,
+    configured_thinking_level,
     count_gemini_tokens,
     is_openrouter_model_allowed,
     load_ai_config,
@@ -5628,13 +5631,14 @@ def _reduce_analysis_context(
                         and "portfolio"
                         not in verification_companies[index].get("roles", [])
                     ),
-                    len(verification_companies) - 1,
+                    None,
                 )
-                verification_companies.pop(removable_index)
-                removed += 1
-                if not verification_companies:
-                    reduced.pop("web_verification", None)
-                continue
+                if removable_index is not None:
+                    verification_companies.pop(removable_index)
+                    removed += 1
+                    if not verification_companies:
+                        reduced.pop("web_verification", None)
+                    continue
             watchlist = reduced.get("watchlist")
             if isinstance(watchlist, list) and watchlist:
                 watchlist.pop()
@@ -5656,6 +5660,12 @@ def _reduce_analysis_context(
                         break
                 if portfolio_headlines_removed:
                     continue
+            if isinstance(verification_companies, list) and verification_companies:
+                verification_companies.pop()
+                removed += 1
+                if not verification_companies:
+                    reduced.pop("web_verification", None)
+                continue
             risk_metrics = reduced.get("deterministic_signals")
             if isinstance(risk_metrics, dict):
                 risk_metrics = risk_metrics.get("portfolio_risk_metrics")
@@ -6027,14 +6037,21 @@ def build_request_body(
     *,
     json_mode: bool = True,
     max_output_tokens: int | None = None,
+    thinking_level: str | None = None,
 ) -> dict[str, Any]:
     if _uses_interactions_api(model):
+        resolved_thinking_level = (
+            thinking_level.strip().lower()
+            if isinstance(thinking_level, str)
+            and thinking_level.strip().lower() in VALID_THINKING_LEVELS
+            else "high"
+        )
         body: dict[str, Any] = {
             "model": model,
             "input": prompt,
             "store": False,
             "generation_config": {
-                "thinking_level": "high",
+                "thinking_level": resolved_thinking_level,
                 "max_output_tokens": 65_536,
             },
         }
@@ -6102,10 +6119,13 @@ def post_gemini(
     json_mode: bool = True,
     max_output_tokens: int | None = None,
     state_path: Path | None = None,
+    read_timeout: int | float | None = None,
+    thinking_level: str | None = None,
 ) -> requests.Response:
     if state_path is None:
         configured_state_path = os.getenv("AI_PROVIDER_STATE_PATH")
         state_path = Path(configured_state_path) if configured_state_path else None
+    resolved_read_timeout = 60 if read_timeout is None else read_timeout
     return post_gemini_request(
         url,
         api_key,
@@ -6114,9 +6134,11 @@ def post_gemini(
             model,
             json_mode=json_mode,
             max_output_tokens=max_output_tokens,
+            thinking_level=thinking_level,
         ),
         config=AI_PROVIDER_CONFIG,
         state_path=state_path,
+        timeout=(10, resolved_read_timeout),
         model=model,
     )
 
@@ -8141,6 +8163,7 @@ def analyze_portfolio(
     attempted_providers: list[str] = []
     gemini_slim_retry_used = False
     force_slim_chain = False
+    prompt_cache: dict[tuple[str, int, bool], str] = {}
 
     def prompt_for(
         profile_name: str,
@@ -8148,6 +8171,10 @@ def analyze_portfolio(
         *,
         force_slim: bool = False,
     ) -> str:
+        cache_key = (profile_name, max_chars, bool(force_slim))
+        cached_prompt = prompt_cache.get(cache_key)
+        if cached_prompt is not None:
+            return cached_prompt
         profile = copy.deepcopy(
             AI_PROVIDER_CONFIG.profiles.get(profile_name, {})
         )
@@ -8172,11 +8199,13 @@ def analyze_portfolio(
             now_local,
             max_chars,
         )
-        return build_analysis_prompt(
+        built_prompt = build_analysis_prompt(
             profiled_inputs,
             now_local,
             news_text=profiled_news,
         )
+        prompt_cache[cache_key] = built_prompt
+        return built_prompt
 
     failed_permanent_keys: set[str] = set()
     for provider_name in AI_PROVIDER_CONFIG.provider_order:
@@ -8273,11 +8302,29 @@ def analyze_portfolio(
                             type(error).__name__,
                         )
                         continue
+            uses_interactions = _uses_interactions_api(active_model)
+            configured_timeout = configured_request_timeout(
+                provider_spec,
+                default=180 if uses_interactions else 60,
+            )
+            configured_thinking = (
+                configured_thinking_level(provider_spec, default="high")
+                if uses_interactions
+                else None
+            )
+            timeout_rescue_pending = False
+            timeout_rescue_attempted = False
             for offset in range(len(keys)):
                 key_index = (start_index + offset) % len(keys)
                 if keys[key_index] in failed_permanent_keys:
                     continue
                 endpoint = gemini_endpoint(gemini_base_url, active_model)
+                if uses_interactions and timeout_rescue_pending:
+                    attempt_thinking: str | None = "medium"
+                    attempt_timeout: int | float = min(configured_timeout, 120)
+                else:
+                    attempt_thinking = configured_thinking
+                    attempt_timeout = configured_timeout
                 try:
                     response = post_gemini(
                         endpoint,
@@ -8285,6 +8332,8 @@ def analyze_portfolio(
                         prompt,
                         model=active_model,
                         state_path=state_path,
+                        read_timeout=attempt_timeout,
+                        thinking_level=attempt_thinking,
                     )
                     result = _validated_analysis_result(
                         extract_json_text(response.json()),
@@ -8298,6 +8347,12 @@ def analyze_portfolio(
                 except requests.RequestException as error:
                     request_errors.append(error)
                     model_errors_for_warning.append(error)
+                    if isinstance(error, ProviderCircuitOpen):
+                        logging.warning(
+                            "El cortacircuitos de %s está abierto; se salta al siguiente modelo.",
+                            active_model,
+                        )
+                        break
                     status = _http_status(error)
                     if _model_not_found(error):
                         logging.warning(
@@ -8326,10 +8381,52 @@ def analyze_portfolio(
                             status or 413,
                         )
                         break
+                    error_detail = (
+                        f" (HTTP {status})"
+                        if status is not None
+                        else f" ({type(error).__name__})"
+                    )
+                    if uses_interactions and timeout_rescue_pending:
+                        timeout_rescue_attempted = True
+                        logging.warning(
+                            "Falló una clave Gemini para %s%s en el intento de "
+                            "rescate (thinking_level=medium); se continúa la cadena.",
+                            active_model,
+                            error_detail,
+                        )
+                        break
+                    if uses_interactions and isinstance(error, requests.Timeout):
+                        has_next_valid_key = any(
+                            keys[(start_index + next_offset) % len(keys)]
+                            not in failed_permanent_keys
+                            for next_offset in range(offset + 1, len(keys))
+                        )
+                        can_lower_thinking = attempt_thinking in {"high", "xhigh"}
+                        if (
+                            has_next_valid_key
+                            and can_lower_thinking
+                            and not timeout_rescue_attempted
+                        ):
+                            timeout_rescue_pending = True
+                            logging.warning(
+                                "Falló una clave Gemini para %s%s con "
+                                "thinking_level=%s; se intenta un único rescate "
+                                "con thinking_level=medium.",
+                                active_model,
+                                error_detail,
+                                attempt_thinking,
+                            )
+                            continue
+                        logging.warning(
+                            "Falló una clave Gemini para %s%s; se continúa la cadena.",
+                            active_model,
+                            error_detail,
+                        )
+                        break
                     logging.warning(
                         "Falló una clave Gemini para %s%s; se continúa la cadena.",
                         active_model,
-                        f" (HTTP {status})" if status is not None else "",
+                        error_detail,
                     )
                 except (KeyError, IndexError, TypeError, ValueError) as error:
                     logging.warning(
@@ -8397,6 +8494,10 @@ def analyze_portfolio(
             bool(provider_spec.get("json_mode", True)),
             max_chars,
             config=AI_PROVIDER_CONFIG,
+            request_timeout_seconds=configured_request_timeout(
+                provider_spec,
+                default=60,
+            ),
         )
         model_to_use = configured_model(provider_spec)
         if provider_name == "openrouter" and not is_openrouter_model_allowed(
@@ -8455,7 +8556,11 @@ def analyze_portfolio(
                     logging.warning(
                         "Se agotó el proveedor %s%s; se prueba el siguiente.",
                         provider_name,
-                        f" (HTTP {status})" if status is not None else "",
+                        (
+                            f" (HTTP {status})"
+                            if status is not None
+                            else f" ({type(error).__name__})"
+                        ),
                     )
                     break
                 except (InvalidProviderResponse, KeyError, IndexError, TypeError, ValueError) as error:

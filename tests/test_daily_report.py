@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import tempfile
@@ -12,7 +13,7 @@ import requests
 from cryptography.fernet import Fernet
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
-from ai_providers import AIProviderConfig
+from ai_providers import AIProviderConfig, ProviderCircuitOpen, load_ai_config
 from scripts.validate_public_portfolio import validate as validate_public_portfolio
 from daily_report import (
     AI_ANALYSIS_PROMPT_VERSION,
@@ -159,6 +160,12 @@ class SentimentTests(unittest.TestCase):
         )
         token_count_patcher.start()
         self.addCleanup(token_count_patcher.stop)
+        recent_news_patcher = patch(
+            "daily_report.collect_recent_portfolio_news",
+            return_value=[],
+        )
+        self.collect_recent_news_mock = recent_news_patcher.start()
+        self.addCleanup(recent_news_patcher.stop)
         news_patcher = patch("daily_report.collect_financial_news", return_value=[])
         self.collect_news_mock = news_patcher.start()
         self.addCleanup(news_patcher.stop)
@@ -6550,12 +6557,13 @@ class SentimentTests(unittest.TestCase):
                     "lookthrough": {"EX0": ["A" * 1000]},
                     "correlation_vs_eunl": 0.75,
                     "note": "Nota " * 1000,
-                    "stress_tests": {
-                        "crash": {
+                    "stress_tests": [
+                        {
+                            "scenario": "crash",
                             "return_pct": -20.0,
                             "assumption": "Supuesto " * 500,
                         }
-                    },
+                    ],
                     "max_drawdown_pct": -12.5,
                 }
             },
@@ -6586,6 +6594,7 @@ class SentimentTests(unittest.TestCase):
         self.assertNotIn("correlation_matrix", risk_metrics)
         self.assertNotIn("lookthrough", risk_metrics)
         self.assertEqual(risk_metrics["max_drawdown_pct"], -12.5)
+        self.assertNotIn("assumption", risk_metrics["stress_tests"][0])
 
     def test_prompt_reduction_keeps_portfolio_and_previous_analysis_memory(self):
         now = datetime(2026, 10, 6, 12, 0, tzinfo=TIMEZONE)
@@ -8391,6 +8400,489 @@ class SentimentTests(unittest.TestCase):
         self.assertTrue(payload["analysis"]["is_stale"])
         self.assertIn("no ejecutó Gemini", payload["analysis"]["warning"])
         self.assertEqual(payload["alerts_today"], [])
+
+    @patch("daily_report.requests.post")
+    def test_gemini_chain_passes_configured_timeouts_and_thinking_levels(
+        self,
+        post_mock,
+    ):
+        repo_config = load_ai_config(
+            Path(__file__).resolve().parents[1] / "ai_config.json"
+        )
+        custom_providers = copy.deepcopy(repo_config.providers)
+        custom_providers["gemini"]["thinking_level"] = "low"
+        custom_config = AIProviderConfig(
+            provider_order=repo_config.provider_order,
+            max_retries=0,
+            circuit_failure_threshold=10,
+            providers=custom_providers,
+            profiles=repo_config.profiles,
+        )
+        not_found_payload = {"error": {"message": "model is not found"}}
+
+        def model_not_found_response():
+            response = SimpleNamespace(
+                status_code=404,
+                headers={},
+                json=lambda: not_found_payload,
+            )
+            response.raise_for_status = lambda: (_ for _ in ()).throw(
+                requests.HTTPError(response=response)
+            )
+            return response
+
+        valid_result = {
+            "portfolio_assessment": "Evaluación final.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "top_buys": [],
+            "sell_candidates": [],
+            "market_context": "Contexto.",
+            "risks": [],
+        }
+        success_response = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(valid_result)}]}}
+                ]
+            },
+        )
+        post_mock.side_effect = [
+            model_not_found_response(),
+            model_not_found_response(),
+            model_not_found_response(),
+            success_response,
+        ]
+
+        with (
+            patch("daily_report.AI_PROVIDER_CONFIG", custom_config),
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            analysis = analyze_portfolio(
+                [],
+                [],
+                api_key="key-1",
+                cache_path=Path(temp_dir) / "gemini_cache.json",
+                send_telegram=False,
+            )
+
+        self.assertEqual(analysis.model_used, "gemini-3.5-flash-lite")
+        self.assertEqual(post_mock.call_count, 4)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in post_mock.call_args_list],
+            [(10, 180), (10, 180), (10, 90), (10, 60)],
+        )
+        self.assertEqual(
+            post_mock.call_args_list[0].kwargs["json"]["model"],
+            "gemini-helium",
+        )
+        self.assertEqual(
+            post_mock.call_args_list[0].kwargs["json"]["generation_config"][
+                "thinking_level"
+            ],
+            "low",
+        )
+        self.assertEqual(
+            post_mock.call_args_list[1].kwargs["json"]["model"],
+            "gemini-4-hydrogen",
+        )
+        self.assertEqual(
+            post_mock.call_args_list[1].kwargs["json"]["generation_config"][
+                "thinking_level"
+            ],
+            "high",
+        )
+
+    @patch("ai_providers.time.sleep")
+    @patch("daily_report.requests.post")
+    def test_interactions_timeout_attempts_single_medium_rescue_without_exhausting_pool(
+        self,
+        post_mock,
+        sleep_mock,
+    ):
+        repo_config = load_ai_config(
+            Path(__file__).resolve().parents[1] / "ai_config.json"
+        )
+        valid_result = {
+            "portfolio_assessment": "Resuelta en Hydrogen.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "top_buys": [],
+            "sell_candidates": [],
+            "market_context": "Contexto.",
+            "risks": [],
+        }
+        hydrogen_success = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": json.dumps(valid_result)}
+                        ],
+                    }
+                ]
+            },
+        )
+        post_mock.side_effect = [
+            requests.ReadTimeout("helium high timed out"),
+            requests.ReadTimeout("helium medium timed out"),
+            hydrogen_success,
+        ]
+
+        with (
+            patch("daily_report.AI_PROVIDER_CONFIG", repo_config),
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            with self.assertLogs(level="WARNING") as captured_logs:
+                analysis = analyze_portfolio(
+                    [],
+                    [],
+                    api_key="key1,key2,key3,key4,key5",
+                    cache_path=Path(temp_dir) / "gemini_cache.json",
+                    send_telegram=False,
+                )
+
+        self.assertEqual(analysis.model_used, "gemini-4-hydrogen")
+        self.assertEqual(post_mock.call_count, 3)
+        sleep_mock.assert_not_called()
+        first_call, rescue_call, hydrogen_call = post_mock.call_args_list
+        self.assertEqual(first_call.kwargs["headers"]["x-goog-api-key"], "key1")
+        self.assertEqual(first_call.kwargs["timeout"], (10, 180))
+        self.assertEqual(first_call.kwargs["json"]["model"], "gemini-helium")
+        self.assertEqual(
+            first_call.kwargs["json"]["generation_config"]["thinking_level"],
+            "high",
+        )
+        self.assertEqual(rescue_call.kwargs["headers"]["x-goog-api-key"], "key2")
+        self.assertEqual(rescue_call.kwargs["timeout"], (10, 120))
+        self.assertEqual(rescue_call.kwargs["json"]["model"], "gemini-helium")
+        self.assertEqual(
+            rescue_call.kwargs["json"]["generation_config"]["thinking_level"],
+            "medium",
+        )
+        self.assertEqual(hydrogen_call.kwargs["headers"]["x-goog-api-key"], "key1")
+        self.assertEqual(hydrogen_call.kwargs["timeout"], (10, 180))
+        self.assertEqual(hydrogen_call.kwargs["json"]["model"], "gemini-4-hydrogen")
+        self.assertEqual(
+            hydrogen_call.kwargs["json"]["generation_config"]["thinking_level"],
+            "high",
+        )
+        self.assertTrue(
+            any("ReadTimeout" in message for message in captured_logs.output)
+        )
+
+        # Verify rescue succeeding on gemini-helium with thinking_level="medium"
+        post_mock.reset_mock()
+        post_mock.side_effect = [
+            requests.ReadTimeout("helium high timed out"),
+            hydrogen_success,
+        ]
+        with (
+            patch("daily_report.AI_PROVIDER_CONFIG", repo_config),
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            rescued = analyze_portfolio(
+                [],
+                [],
+                api_key="key1,key2,key3,key4,key5",
+                cache_path=Path(temp_dir) / "gemini_cache.json",
+                send_telegram=False,
+            )
+
+        self.assertEqual(rescued.model_used, "gemini-helium")
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertEqual(
+            post_mock.call_args_list[1].kwargs["json"]["generation_config"][
+                "thinking_level"
+            ],
+            "medium",
+        )
+        self.assertEqual(
+            post_mock.call_args_list[1].kwargs["timeout"],
+            (10, 120),
+        )
+
+    @patch("daily_report.requests.post")
+    def test_daily_quota_429_does_not_open_circuit_breaker_for_remaining_keys(
+        self,
+        post_mock,
+    ):
+        repo_config = load_ai_config(
+            Path(__file__).resolve().parents[1] / "ai_config.json"
+        )
+        strict_config = AIProviderConfig(
+            provider_order=repo_config.provider_order,
+            max_retries=1,
+            circuit_failure_threshold=1,
+            circuit_cooldown_seconds=300,
+            providers=repo_config.providers,
+            profiles=repo_config.profiles,
+        )
+        daily_quota_payload = {
+            "error": {
+                "message": "Daily quota exceeded",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [
+                            {
+                                "quotaMetric": "generate_content_free_tier_requests",
+                                "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                            }
+                        ],
+                    }
+                ],
+            }
+        }
+
+        def quota_429():
+            response = SimpleNamespace(
+                status_code=429,
+                headers={},
+                text="GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                json=lambda: daily_quota_payload,
+            )
+            response.raise_for_status = lambda: (_ for _ in ()).throw(
+                requests.HTTPError(response=response)
+            )
+            return response
+
+        valid_result = {
+            "portfolio_assessment": "Cuarta clave exitosa en Helium.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "top_buys": [],
+            "sell_candidates": [],
+            "market_context": "Contexto.",
+            "risks": [],
+        }
+        helium_success = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": json.dumps(valid_result)}
+                        ],
+                    }
+                ]
+            },
+        )
+        post_mock.side_effect = [
+            quota_429(),
+            quota_429(),
+            quota_429(),
+            helium_success,
+        ]
+
+        with (
+            patch("daily_report.AI_PROVIDER_CONFIG", strict_config),
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            cache_path = Path(temp_dir) / "gemini_cache.json"
+            state_path = Path(temp_dir) / "ai_provider_state.json"
+            analysis = analyze_portfolio(
+                [],
+                [],
+                api_key="k1,k2,k3,k4,k5",
+                cache_path=cache_path,
+                send_telegram=False,
+            )
+            state_data = (
+                json.loads(state_path.read_text(encoding="utf-8"))
+                if state_path.exists()
+                else {}
+            )
+
+        self.assertEqual(analysis.model_used, "gemini-helium")
+        self.assertEqual(
+            [
+                call.kwargs["headers"]["x-goog-api-key"]
+                for call in post_mock.call_args_list
+            ],
+            ["k1", "k2", "k3", "k4"],
+        )
+        self.assertNotIn("gemini:gemini-helium", state_data)
+
+    @patch("daily_report.requests.post")
+    def test_circuit_open_breaks_key_loop_immediately_and_logs_error_types_without_status(
+        self,
+        post_mock,
+    ):
+        repo_config = load_ai_config(
+            Path(__file__).resolve().parents[1] / "ai_config.json"
+        )
+        valid_result = {
+            "portfolio_assessment": "Resuelta tras salto de circuito.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "top_buys": [],
+            "sell_candidates": [],
+            "market_context": "Contexto.",
+            "risks": [],
+        }
+        hydrogen_success = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {"type": "text", "text": json.dumps(valid_result)}
+                        ],
+                    }
+                ]
+            },
+        )
+        post_mock.side_effect = [
+            requests.ConnectionError("upstream reset"),
+            hydrogen_success,
+        ]
+        future_open = (
+            datetime.now(timezone.utc) + timedelta(minutes=5)
+        ).isoformat()
+
+        with (
+            patch(
+                "daily_report.AI_PROVIDER_CONFIG",
+                AIProviderConfig(
+                    provider_order=repo_config.provider_order,
+                    max_retries=0,
+                    circuit_failure_threshold=5,
+                    providers=repo_config.providers,
+                    profiles=repo_config.profiles,
+                ),
+            ),
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            cache_path = Path(temp_dir) / "gemini_cache.json"
+            state_path = Path(temp_dir) / "ai_provider_state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "gemini:gemini-helium": {
+                            "failures": 5,
+                            "opened_until": future_open,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertLogs(level="WARNING") as captured_logs:
+                analysis = analyze_portfolio(
+                    [],
+                    [],
+                    api_key="k1,k2,k3,k4,k5",
+                    cache_path=cache_path,
+                    send_telegram=False,
+                )
+
+        self.assertEqual(analysis.model_used, "gemini-4-hydrogen")
+        self.assertEqual(post_mock.call_count, 2)
+        circuit_logs = [
+            line
+            for line in captured_logs.output
+            if "El cortacircuitos de gemini-helium está abierto; se salta al siguiente modelo."
+            in line
+        ]
+        self.assertEqual(len(circuit_logs), 1)
+        self.assertTrue(
+            any(
+                "Falló una clave Gemini para gemini-4-hydrogen (ConnectionError); se continúa la cadena."
+                in line
+                for line in captured_logs.output
+            )
+        )
+
+    @patch("daily_report.requests.post")
+    def test_prompt_reduction_is_cached_across_gemini_fallback_models(
+        self,
+        post_mock,
+    ):
+        repo_config = load_ai_config(
+            Path(__file__).resolve().parents[1] / "ai_config.json"
+        )
+        test_config = AIProviderConfig(
+            provider_order=repo_config.provider_order,
+            max_retries=0,
+            circuit_failure_threshold=20,
+            providers=repo_config.providers,
+            profiles=repo_config.profiles,
+        )
+        now_utc = datetime(2026, 10, 26, 12, 0, tzinfo=timezone.utc)
+        self.collect_radar_mock.return_value = [
+            GlobalMarketNews(
+                title=f"Macro {index} " + ("x" * 600),
+                source="CNBC",
+                published=now_utc,
+                url=f"https://example.test/macro/{index}",
+                summary="Resumen " + ("y" * 600),
+            )
+            for index in range(180)
+        ]
+        not_found = SimpleNamespace(
+            status_code=404,
+            headers={},
+            json=lambda: {"error": {"message": "model is not found"}},
+        )
+        not_found.raise_for_status = lambda: (_ for _ in ()).throw(
+            requests.HTTPError(response=not_found)
+        )
+        valid_result = {
+            "portfolio_assessment": "Evaluación cacheada.",
+            "diversification": "Diversificada.",
+            "recommended_changes": "Mantener.",
+            "top_buys": [],
+            "sell_candidates": [],
+            "market_context": "Contexto.",
+            "risks": [],
+        }
+        flash_lite_success = SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(valid_result)}]}}
+                ]
+            },
+        )
+        post_mock.side_effect = [
+            not_found,
+            not_found,
+            not_found,
+            flash_lite_success,
+        ]
+
+        with (
+            patch("daily_report.AI_PROVIDER_CONFIG", test_config),
+            patch(
+                "daily_report._reduce_analysis_context",
+                wraps=_reduce_analysis_context,
+            ) as reduce_spy,
+            tempfile.TemporaryDirectory() as temp_dir,
+        ):
+            with self.assertLogs(level="WARNING") as captured_logs:
+                analysis = analyze_portfolio(
+                    [],
+                    [],
+                    api_key="k1,k2",
+                    cache_path=Path(temp_dir) / "gemini_cache.json",
+                    now_utc=now_utc,
+                    send_telegram=False,
+                )
+
+        self.assertEqual(analysis.model_used, "gemini-3.5-flash-lite")
+        self.assertEqual(post_mock.call_count, 4)
+        self.assertEqual(reduce_spy.call_count, 1)
+        reduction_warnings = [
+            line
+            for line in captured_logs.output
+            if "Se redujo el contexto IA al límite de 150000 caracteres" in line
+        ]
+        self.assertEqual(len(reduction_warnings), 1)
 
 
 class RotationMetricTests(unittest.TestCase):

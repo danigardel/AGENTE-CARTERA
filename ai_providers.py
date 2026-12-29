@@ -40,6 +40,8 @@ class AIProviderConfig:
 
 
 DEFAULT_AI_PROVIDER_CONFIG = AIProviderConfig()
+VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
+LONG_READ_TIMEOUT_NO_RETRY_SECONDS = 90.0
 
 
 class ProviderCircuitOpen(requests.RequestException):
@@ -114,6 +116,26 @@ def load_ai_config(path: Path | None = None) -> AIProviderConfig:
             "Proveedores no definidos en ai_config.json: "
             + ", ".join(sorted(str(item) for item in unknown_providers))
         )
+    for provider_name, spec in provider_configs.items():
+        if not isinstance(provider_name, str) or not isinstance(spec, dict):
+            raise ValueError("Cada proveedor en providers debe ser un objeto.")
+        if spec.get("request_timeout_seconds") is not None:
+            _config_float(
+                spec,
+                "request_timeout_seconds",
+                60.0,
+                minimum=10.0,
+                maximum=600.0,
+            )
+        if spec.get("thinking_level") is not None:
+            thinking_level = spec.get("thinking_level")
+            if (
+                not isinstance(thinking_level, str)
+                or thinking_level.strip().lower() not in VALID_THINKING_LEVELS
+            ):
+                raise ValueError(
+                    f"thinking_level no válido para {provider_name}: {thinking_level}"
+                )
     profiles = raw.get("profiles", {})
     if not isinstance(profiles, dict):
         raise ValueError("profiles debe ser un objeto JSON.")
@@ -287,6 +309,35 @@ def configured_api_keys(spec: dict[str, Any]) -> list[str]:
     return parse_api_keys(os.getenv(key_env) if isinstance(key_env, str) else None)
 
 
+def configured_request_timeout(
+    spec: dict[str, Any],
+    *,
+    default: int | float = 60,
+) -> int | float:
+    raw_value = spec.get("request_timeout_seconds")
+    if (
+        isinstance(raw_value, (int, float))
+        and not isinstance(raw_value, bool)
+        and math.isfinite(raw_value)
+        and 10 <= raw_value <= 600
+    ):
+        return int(raw_value) if isinstance(raw_value, int) else float(raw_value)
+    return default
+
+
+def configured_thinking_level(
+    spec: dict[str, Any],
+    *,
+    default: str = "high",
+) -> str:
+    raw_value = spec.get("thinking_level")
+    if isinstance(raw_value, str):
+        normalized = raw_value.strip().lower()
+        if normalized in VALID_THINKING_LEVELS:
+            return normalized
+    return default
+
+
 def is_openrouter_model_allowed(model: str) -> bool:
     return (
         model == "openrouter/free"
@@ -308,6 +359,7 @@ class OpenAICompatibleProvider:
         max_prompt_chars: int = 20_000,
         *,
         config: AIProviderConfig = DEFAULT_AI_PROVIDER_CONFIG,
+        request_timeout_seconds: int | float = 60,
     ) -> None:
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -318,6 +370,7 @@ class OpenAICompatibleProvider:
         self.json_mode = json_mode
         self.max_prompt_chars = max_prompt_chars
         self.config = config
+        self.request_timeout_seconds = request_timeout_seconds
 
     def complete(
         self,
@@ -378,7 +431,7 @@ class OpenAICompatibleProvider:
                         f"{self.base_url}/chat/completions",
                         headers=headers,
                         json=request_body,
-                        timeout=(10, 60),
+                        timeout=(10, self.request_timeout_seconds),
                     )
                     response.raise_for_status()
                     body = response.json()
@@ -660,6 +713,25 @@ class PersistentCircuitBreaker:
                 )
 
 
+def _is_service_availability_failure(error: requests.RequestException) -> bool:
+    if isinstance(error, (requests.Timeout, requests.ConnectionError)):
+        return True
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return isinstance(status, int) and 500 <= status <= 599
+
+
+def _effective_read_timeout(
+    timeout: tuple[int | float, int | float] | int | float,
+) -> float:
+    if isinstance(timeout, tuple) and len(timeout) >= 2:
+        value = timeout[1]
+    else:
+        value = timeout
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return 60.0
+
+
 def post_gemini_request(
     url: str,
     api_key: str,
@@ -667,7 +739,7 @@ def post_gemini_request(
     *,
     config: AIProviderConfig = DEFAULT_AI_PROVIDER_CONFIG,
     state_path: Path | None = None,
-    timeout: tuple[int, int] = (10, 60),
+    timeout: tuple[int | float, int | float] = (10, 60),
     model: str | None = None,
 ) -> requests.Response:
     if model is None:
@@ -681,6 +753,7 @@ def post_gemini_request(
     )
     breaker.ensure_closed()
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    read_timeout = _effective_read_timeout(timeout)
     for attempt in range(config.max_retries + 1):
         try:
             response = requests.post(
@@ -693,18 +766,24 @@ def post_gemini_request(
             breaker.record_success()
             return response
         except requests.RequestException as error:
+            if (
+                isinstance(error, requests.Timeout)
+                and read_timeout >= LONG_READ_TIMEOUT_NO_RETRY_SECONDS
+            ):
+                breaker.record_failure()
+                raise
             status = getattr(getattr(error, "response", None), "status_code", None)
             retry_after = _retry_after_seconds(error)
             if status == 429 and (
                 _response_indicates_daily_quota(error)
                 or (retry_after is not None and retry_after > 60)
             ):
-                breaker.record_failure()
                 raise
             if classify_error(error) != "retryable":
                 raise
             if attempt >= config.max_retries:
-                breaker.record_failure()
+                if _is_service_availability_failure(error):
+                    breaker.record_failure()
                 raise
             retry_after = _retry_after_seconds(error)
             exponential_delay = min(
