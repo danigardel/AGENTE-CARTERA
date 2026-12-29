@@ -1135,7 +1135,7 @@ def fetch_headlines(
             continue
         if reference_time is not None and window_hours is not None:
             cutoff = reference_time - timedelta(hours=window_hours)
-            if published < cutoff or published > reference_time:
+            if published < cutoff or published > reference_time + timedelta(minutes=15):
                 continue
         elif published.date() != report_date:
             continue
@@ -1214,7 +1214,7 @@ def fetch_financial_news(
             continue
         if reference_time is not None and window_hours is not None:
             cutoff = reference_time - timedelta(hours=window_hours)
-            if published < cutoff or published > reference_time:
+            if published < cutoff or published > reference_time + timedelta(minutes=15):
                 continue
         elif published.date() != report_date:
             continue
@@ -1494,7 +1494,10 @@ def _fetch_bing_news_verification(
             not title
             or published is None
             or (recent_cutoff is not None and published < recent_cutoff)
-            or (reference_time is not None and published > reference_time)
+            or (
+                reference_time is not None
+                and published > reference_time + timedelta(minutes=15)
+            )
             or parsed_url.scheme not in {"http", "https"}
             or not parsed_url.netloc
             or _is_duplicate_headline(title, seen_titles)
@@ -1942,7 +1945,7 @@ def _fetch_macro_feed(
             continue
         if reference_time is not None:
             cutoff = reference_time - timedelta(hours=36)
-            if published < cutoff or published > reference_time:
+            if published < cutoff or published > reference_time + timedelta(minutes=15):
                 continue
         elif published.date() != report_date:
             continue
@@ -5510,7 +5513,7 @@ METODO
 ESTILO
 - Expresa toda variacion diaria y porcentaje con 2 decimales y signo, por ejemplo +0,20 % o -0,45 %. Usa separador decimal de coma en texto humano y conserva el dato JSON numerico con punto.
 - Secciones periféricas al grano: telegram_summary máximo 55 palabras; market_context 3–4 puntos breves; portfolio_assessment máximo 85 palabras; diversification máximo 85; recommended_changes máximo 90; top_buys máximo 60 palabras por candidata; external_ideas máximo 60; sell_candidates máximo 60; risks 3–4 bullets concisos.
-- position_analysis: 120–180 palabras por posición, con la variacion, catalizador o ausencia de catalizador, precio actual, distancia a SMA200, PER+PEG, precio suelo/soprte ATR, próximo hito, riesgo principal, impacto y nivel de confianza.
+- position_analysis: 120–180 palabras por posición, con la variacion, catalizador o ausencia de catalizador, precio actual, distancia a SMA200, PER+PEG, precio suelo/soporte ATR, próximo hito, riesgo principal, impacto y nivel de confianza.
 - top_buys y candidatas mantienen como máximo 60 palabras por entrada.
 - Cifras con unidad y fecha. MANTENER/COMPRAR/VENDER es evaluacion analitica, no instruccion.
 - En todos los campos de texto libre, menciona las empresas por su nombre legible y nunca por tickers tecnicos. Conserva los tickers exactos solo en los campos JSON "ticker" que exige el esquema.
@@ -5581,12 +5584,8 @@ def _reduce_analysis_context(
             radar.pop()
             removed += 1
             continue
-        if reduced_news:
-            reduced_news = reduced_news.rsplit("\n", 1)[0] if "\n" in reduced_news else ""
-            removed += 1
-            continue
         headlines_removed = False
-        for section in ("portfolio", "watchlist"):
+        for section in ("watchlist",):
             rows = reduced.get(section)
             if not isinstance(rows, list):
                 continue
@@ -5641,6 +5640,22 @@ def _reduce_analysis_context(
                 watchlist.pop()
                 removed += 1
                 continue
+            if reduced_news:
+                reduced_news = reduced_news.rsplit("\n", 1)[0] if "\n" in reduced_news else ""
+                removed += 1
+                continue
+            portfolio = reduced.get("portfolio")
+            if isinstance(portfolio, list):
+                portfolio_headlines_removed = False
+                for row in portfolio:
+                    headlines = row.get("headlines") if isinstance(row, dict) else None
+                    if isinstance(headlines, list) and headlines:
+                        headlines.pop()
+                        removed += 1
+                        portfolio_headlines_removed = True
+                        break
+                if portfolio_headlines_removed:
+                    continue
             risk_metrics = reduced.get("deterministic_signals")
             if isinstance(risk_metrics, dict):
                 risk_metrics = risk_metrics.get("portfolio_risk_metrics")
@@ -5657,12 +5672,17 @@ def _reduce_analysis_context(
                         changed = True
                 stress_tests = risk_metrics.get("stress_tests")
                 if isinstance(stress_tests, dict):
-                    for value in stress_tests.values():
-                        if isinstance(value, dict):
-                            for key in ("assumption", "description", "note"):
-                                if key in value:
-                                    value.pop(key)
-                                    changed = True
+                    stress_entries = stress_tests.values()
+                elif isinstance(stress_tests, list):
+                    stress_entries = stress_tests
+                else:
+                    stress_entries = ()
+                for value in stress_entries:
+                    if isinstance(value, dict):
+                        for key in ("assumption", "description", "note"):
+                            if key in value:
+                                value.pop(key)
+                                changed = True
                 if changed:
                     removed += 1
                     continue
@@ -8057,9 +8077,10 @@ def analyze_portfolio(
         window_hours=news_window_hours,
         max_items=MAX_GEMINI_NEWS_ITEMS,
     )
-    fallback_financial_news = collect_financial_news(
-        recent_news_companies,
-        now_local.date(),
+    fallback_financial_news = (
+        collect_financial_news(recent_news_companies, now_local.date())
+        if not financial_news
+        else []
     )
     if fallback_financial_news or financial_news:
         merged_news: dict[tuple[str, str], FinancialNewsItem] = {}

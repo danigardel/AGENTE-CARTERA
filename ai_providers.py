@@ -514,13 +514,11 @@ def _response_indicates_daily_quota(error: requests.RequestException) -> bool:
     return any(
         marker in text
         for marker in (
-            "quota failure",
             "perday",
+            "per_day",
             "per day",
             "daily",
             "rpd",
-            "quotaid",
-            "quotametric",
         )
     )
 
