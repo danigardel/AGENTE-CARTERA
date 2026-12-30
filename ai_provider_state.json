@@ -1,1 +1,1 @@
-{"gemini:gemini-3.7-flash": {"failures": 5, "opened_until": "2026-12-29T09:20:09.117739+00:00"}, "gemini:gemini-3.8-flash": {"failures": 5, "opened_until": "2026-12-29T20:26:44.394003+00:00"}, "gemini:gemini-helium": {"failures": 5, "opened_until": "2026-12-30T06:40:19.289116+00:00"}}
+{"gemini:gemini-3.7-flash": {"failures": 5, "opened_until": "2026-12-29T09:20:09.117739+00:00"}, "gemini:gemini-3.8-flash": {"failures": 5, "opened_until": "2026-12-29T20:26:44.394003+00:00"}, "gemini:gemini-helium": {"failures": 2}}
